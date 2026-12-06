@@ -30,6 +30,7 @@ import net.portswigger.mcp.KtorServerManager
 import net.portswigger.mcp.STREAMABLE_HTTP_PATH
 import net.portswigger.mcp.ServerState
 import net.portswigger.mcp.TestSseMcpClient
+import net.portswigger.mcp.config.ConfigUi
 import net.portswigger.mcp.config.McpConfig
 import net.portswigger.mcp.config.components.ToolsetPanel
 import net.portswigger.mcp.schema.asInputSchema
@@ -387,6 +388,20 @@ class EnhancedToolsTest {
         val config = McpConfig(storage, logging)
         val panel = ToolsetPanel(config, BurpSuiteEdition.PROFESSIONAL)
         assertDoesNotThrow { panel.updateUI() }
+
+        // ConfigUi fixed two-column layout gives both config pane and Toolset pane exact widths (never squashed)
+        val ui = ConfigUi(config, BurpSuiteEdition.PROFESSIONAL)
+        val root = ui.component
+        root.setBounds(0, 0, 1440, 820)
+        root.doLayout()
+        val columns = root.getComponent(0) as java.awt.Container
+        columns.doLayout()
+        val leftPane = columns.getComponent(0)
+        val rightPane = columns.getComponent(1)
+        assertTrue(leftPane.width >= 520, "Left config pane width was squashed: ${leftPane.width}")
+        assertTrue(rightPane.width >= 600, "Right toolset pane width was squashed: ${rightPane.width}")
+        assertTrue(rightPane.x > leftPane.x + leftPane.width, "Left and right panes must not overlap")
+        ui.cleanup()
     }
 
     @Test

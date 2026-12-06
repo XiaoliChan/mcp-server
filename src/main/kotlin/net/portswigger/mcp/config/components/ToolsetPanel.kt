@@ -38,7 +38,7 @@ class ToolsetPanel(
     private var detailPanel: JPanel? = null
 
     private val detailTitleLabel = JLabel("Select a tool to inspect details")
-    private val detailTextArea = JTextArea(2, 40)
+    private val detailTextArea = JTextArea(2, 20)
     private val copyNameButton = Design.createOutlinedButton("Copy Tool Name")
     private var uiInitialized = false
 
@@ -144,6 +144,7 @@ class ToolsetPanel(
             setShowGrid(false)
             intercellSpacing = Dimension(0, 1)
             fillsViewportHeight = true
+            preferredScrollableViewportSize = Dimension(520, 360)
             autoResizeMode = JTable.AUTO_RESIZE_LAST_COLUMN
 
             columnModel.getColumn(0).apply {

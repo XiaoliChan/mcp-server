@@ -247,7 +247,7 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
         internal fun resolveServerVersion(): String {
             return KtorServerManager::class.java.`package`?.implementationVersion
                 ?.takeIf { it.isNotBlank() }
-                ?: "1.5.1"
+                ?: "1.5.2"
         }
 
         internal fun detectPreferredLanIpv4(forceRefresh: Boolean = false): String? {
