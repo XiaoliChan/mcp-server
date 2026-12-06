@@ -33,6 +33,7 @@ private const val TOKEN_QUERY_PARAM = "token"
 
 class KtorServerManager(private val api: MontoyaApi) : ServerManager {
 
+    @Volatile
     private var server: EmbeddedServer<*, *>? = null
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
 
@@ -122,7 +123,7 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                                 queryToken = call.request.queryParameters[TOKEN_QUERY_PARAM]
                             )
                             if (!isValidToken(config.apiToken, providedToken)) {
-                                api.logging().logToOutput("Blocked unauthorized MCP request to ${call.request.uri}")
+                                api.logging().logToOutput("Blocked unauthorized MCP request to ${call.request.path()}")
                                 call.response.header(HttpHeaders.WWWAuthenticate, "Bearer")
                                 call.respond(HttpStatusCode.Unauthorized, "Unauthorized: invalid or missing API token")
                                 finish()
@@ -184,11 +185,20 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
     }
 
     override fun shutdown() {
-        server?.stop(1000, 5000)
-        server = null
+        runCatching {
+            executor.submit {
+                server?.stop(1000, 5000)
+                server = null
+            }.get(6, TimeUnit.SECONDS)
+        }.onFailure {
+            runCatching { server?.stop(1000, 3000) }
+            server = null
+        }
 
         executor.shutdown()
-        executor.awaitTermination(10, TimeUnit.SECONDS)
+        if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+            executor.shutdownNow()
+        }
     }
 
     private fun isValidOrigin(origin: String, allowedHosts: Set<String>): Boolean {
@@ -225,30 +235,43 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
     }
 
     companion object {
-        private val VIRTUAL_INTERFACE_PREFIXES = listOf(
-            "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "lo", "vmnet", "vboxnet", "cni", "flannel"
+        private val VIRTUAL_CONTAINER_PREFIXES = listOf(
+            "docker", "br-", "veth", "virbr", "lo", "vmnet", "vboxnet", "cni", "flannel"
         )
+        private val VPN_INTERFACE_PREFIXES = listOf("tun", "tap", "wg", "tailscale")
+        private const val LAN_IP_CACHE_TTL_MS = 10_000L
+
+        @Volatile
+        private var cachedLanIp: Pair<Long, String?>? = null
 
         internal fun resolveServerVersion(): String {
             return KtorServerManager::class.java.`package`?.implementationVersion
                 ?.takeIf { it.isNotBlank() }
-                ?: "1.5.0"
+                ?: "1.5.1"
         }
 
-        internal fun detectPreferredLanIpv4(): String? {
-            return runCatching {
+        internal fun detectPreferredLanIpv4(forceRefresh: Boolean = false): String? {
+            val now = System.currentTimeMillis()
+            val cached = cachedLanIp
+            if (!forceRefresh && cached != null && (now - cached.first) < LAN_IP_CACHE_TTL_MS) {
+                return cached.second
+            }
+
+            val detected = runCatching {
                 val candidates = mutableListOf<Pair<Int, String>>()
                 NetworkInterface.getNetworkInterfaces()?.asSequence()?.forEach { iface ->
                     val name = iface.name.lowercase()
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) return@forEach
-                    if (VIRTUAL_INTERFACE_PREFIXES.any { name.startsWith(it) }) return@forEach
+                    if (VIRTUAL_CONTAINER_PREFIXES.any { name.startsWith(it) }) return@forEach
 
+                    val isVpn = VPN_INTERFACE_PREFIXES.any { name.startsWith(it) }
                     iface.inetAddresses.asSequence()
                         .filterIsInstance<Inet4Address>()
                         .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
                         .forEach { addr ->
                             val ip = addr.hostAddress ?: return@forEach
                             val priority = when {
+                                isVpn -> 5
                                 ip.startsWith("192.168.") -> 1
                                 ip.startsWith("10.") -> 2
                                 addr.isSiteLocalAddress -> 3
@@ -259,6 +282,9 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                 }
                 candidates.minByOrNull { it.first }?.second
             }.getOrNull()
+
+            cachedLanIp = now to detected
+            return detected
         }
 
         internal fun extractToken(

@@ -9,30 +9,34 @@ import burp.api.montoya.websocket.Direction
 import kotlinx.serialization.Serializable
 
 fun AuditIssue.toSerializableForm(): IssueDetails {
+    val service = httpService()
+    val def = definition()
     return IssueDetails(
         name = name(),
         detail = detail(),
         remediation = remediation(),
-        httpService = HttpService(
-            host = httpService().host(),
-            port = httpService().port(),
-            secure = httpService().secure()
-        ),
+        httpService = service?.let {
+            HttpService(
+                host = it.host(),
+                port = it.port(),
+                secure = it.secure()
+            )
+        },
         baseUrl = baseUrl(),
         severity = AuditIssueSeverity.valueOf(severity().name),
         confidence = AuditIssueConfidence.valueOf(confidence().name),
-        requestResponses = requestResponses().map { it.toSerializableForm() },
-        collaboratorInteractions = collaboratorInteractions().map {
+        requestResponses = requestResponses().orEmpty().map { it.toSerializableForm() },
+        collaboratorInteractions = collaboratorInteractions().orEmpty().map {
             Interaction(
                 interactionId = it.id().toString(),
                 timestamp = it.timeStamp().toString()
             )
         },
         definition = AuditIssueDefinition(
-            id = definition().name(),
-            background = definition().background(),
-            remediation = definition().remediation(),
-            typeIndex = definition().typeIndex(),
+            id = def?.name() ?: name().orEmpty(),
+            background = def?.background(),
+            remediation = def?.remediation(),
+            typeIndex = def?.typeIndex() ?: 0,
         )
     )
 }

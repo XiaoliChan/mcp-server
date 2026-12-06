@@ -15,6 +15,15 @@ import kotlinx.serialization.serializer
 import net.portswigger.mcp.schema.asInputSchema
 import kotlin.experimental.ExperimentalTypeInference
 
+/**
+ * 宽容模式的 MCP 工具参数解析器：忽略未知多余字段并对空值回退默认值，提升对不同客户端/模型的兼容性。
+ */
+@PublishedApi
+internal val toolArgumentsJson = Json {
+    ignoreUnknownKeys = true
+    coerceInputValues = true
+}
+
 @OptIn(InternalSerializationApi::class)
 inline fun <reified I : Any> Server.mcpTool(
     description: String,
@@ -28,7 +37,7 @@ inline fun <reified I : Any> Server.mcpTool(
         try {
             CallToolResult(
                 content = execute(
-                    Json.decodeFromJsonElement(
+                    toolArgumentsJson.decodeFromJsonElement(
                         serializer,
                         request.params.arguments ?: JsonObject(emptyMap())
                     )

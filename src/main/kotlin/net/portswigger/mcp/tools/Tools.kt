@@ -13,6 +13,7 @@ import burp.api.montoya.http.message.HttpHeader
 import burp.api.montoya.http.message.HttpRequestResponse as MontoyaHttpRequestResponse
 import burp.api.montoya.http.message.MimeType
 import burp.api.montoya.http.message.requests.HttpRequest
+import burp.api.montoya.http.message.responses.HttpResponse
 import burp.api.montoya.proxy.ProxyHttpRequestResponse
 import burp.api.montoya.scanner.AuditConfiguration
 import burp.api.montoya.scanner.BuiltInAuditConfiguration
@@ -131,10 +132,15 @@ private fun normalizePrelude(prelude: String): String = prelude
     .replace("\r", "")          // Actual CR → remove
     .replace("\n", "\r\n")      // All LF → proper CRLF
 
+private fun headerNameEquals(headerLine: String, expectedName: String): Boolean {
+    val colonIdx = headerLine.indexOf(':')
+    if (colonIdx <= 0) return false
+    return headerLine.substring(0, colonIdx).trim().equals(expectedName, ignoreCase = true)
+}
+
 /**
- * Automatically updates or inserts the Content-Length header on a normalized HTTP/1.1 request
- * when body bytes are present (or an existing Content-Length header is stale).
- * Skips requests that use Transfer-Encoding (e.g. chunked).
+ * 自动在规范化后的 HTTP/1.1 请求中更新或补全 Content-Length 头；
+ * 若存在 Transfer-Encoding（如 chunked）则跳过。
  */
 internal fun updateContentLengthIfNeeded(normalizedContent: String): String {
     val separatorIndex = normalizedContent.indexOf("\r\n\r\n")
@@ -146,12 +152,12 @@ internal fun updateContentLengthIfNeeded(normalizedContent: String): String {
     if (lines.isEmpty()) return normalizedContent
 
     val headers = lines.drop(1)
-    if (headers.any { it.startsWith("transfer-encoding:", ignoreCase = true) }) {
+    if (headers.any { headerNameEquals(it, "transfer-encoding") }) {
         return normalizedContent
     }
 
     val bodyByteLength = body.toByteArray(Charsets.UTF_8).size
-    val hasContentLength = headers.any { it.startsWith("content-length:", ignoreCase = true) }
+    val hasContentLength = headers.any { headerNameEquals(it, "content-length") }
 
     if (!hasContentLength && bodyByteLength == 0) {
         return normalizedContent
@@ -160,7 +166,7 @@ internal fun updateContentLengthIfNeeded(normalizedContent: String): String {
     val updatedHeaders = mutableListOf<String>()
     var inserted = false
     for (header in headers) {
-        if (header.startsWith("content-length:", ignoreCase = true)) {
+        if (headerNameEquals(header, "content-length")) {
             if (!inserted) {
                 updatedHeaders.add("Content-Length: $bodyByteLength")
                 inserted = true
@@ -192,6 +198,34 @@ private val BINARY_MIME_TYPES = setOf(
     MimeType.LEGACY_SER_AMF
 )
 
+private val BINARY_CONTENT_TYPE_PREFIXES = listOf("image/", "video/", "audio/", "font/")
+
+private val BINARY_CONTENT_TYPES = setOf(
+    "application/octet-stream",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-tar",
+    "application/x-7z-compressed",
+    "application/x-rar-compressed",
+    "application/wasm",
+    "application/java-archive"
+)
+
+internal fun isBinaryHttpResponse(httpResponse: HttpResponse): Boolean {
+    val mime = runCatching { httpResponse.mimeType() }.getOrNull()
+    if (mime != null && mime in BINARY_MIME_TYPES) return true
+
+    val contentType = runCatching { httpResponse.headerValue("Content-Type") }.getOrNull()
+        ?.substringBefore(';')
+        ?.trim()
+        ?.lowercase()
+        ?: return false
+
+    return BINARY_CONTENT_TYPE_PREFIXES.any { contentType.startsWith(it) } || contentType in BINARY_CONTENT_TYPES
+}
+
 internal fun formatHttpResponse(
     response: MontoyaHttpRequestResponse?,
     maxResponseLength: Int = 20_000
@@ -201,14 +235,22 @@ internal fun formatHttpResponse(
     val safeMax = maxResponseLength.coerceIn(1_000, 200_000)
     val httpResponse = runCatching { response.response() }.getOrNull()
     if (httpResponse != null) {
-        val mime = runCatching { httpResponse.mimeType() }.getOrNull()
-        if (mime != null && mime in BINARY_MIME_TYPES) {
+        if (isBinaryHttpResponse(httpResponse)) {
             val rawResponse = httpResponse.toString()
             val headerEnd = rawResponse.indexOf("\r\n\r\n")
             val headerSection = if (headerEnd >= 0) rawResponse.substring(0, headerEnd) else rawResponse.take(2_000)
             val bodyLen = runCatching { httpResponse.body()?.length() }.getOrNull() ?: 0
-            return "$headerSection\r\n\r\n<binary response body omitted: $bodyLen bytes, mimeType=${mime.name}>"
+            val mimeLabel = runCatching { httpResponse.mimeType()?.name }.getOrNull()
+                ?: runCatching { httpResponse.headerValue("Content-Type")?.substringBefore(';')?.trim() }.getOrNull()
+                ?: "BINARY"
+            return "$headerSection\r\n\r\n<binary response body omitted: $bodyLen bytes, mimeType=$mimeLabel>"
         }
+
+        // 优先仅输出响应原文，避免将冗长的原始请求混入并挤占 maxResponseLength 配额
+        val respText = httpResponse.toString()
+        if (respText.length <= safeMax) return respText
+        return respText.take(safeMax) +
+            "\n... (response truncated: showing $safeMax of ${respText.length} chars; pass a higher maxResponseLength up to 200000 to view more)"
     }
 
     val text = response.toString()
@@ -257,11 +299,11 @@ internal fun mutateRawHttpRequest(
     }
 
     val headers = lines.drop(1).toMutableList()
-    val removeSet = removeHeaders?.map { it.trim().lowercase() }?.toSet().orEmpty()
+    val removeSet = removeHeaders?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
     if (removeSet.isNotEmpty()) {
         headers.removeAll { line ->
-            val name = line.substringBefore(':').trim().lowercase()
-            name in removeSet
+            val colonIdx = line.indexOf(':')
+            colonIdx > 0 && line.substring(0, colonIdx).trim().lowercase() in removeSet
         }
     }
 
@@ -269,9 +311,17 @@ internal fun mutateRawHttpRequest(
         for ((key, value) in setHeaders) {
             val trimmedKey = key.trim()
             if (trimmedKey.isEmpty()) continue
-            val existingIdx = headers.indexOfFirst { it.substringBefore(':').trim().equals(trimmedKey, ignoreCase = true) }
+            val existingIdx = headers.indexOfFirst { headerNameEquals(it, trimmedKey) }
             if (existingIdx >= 0) {
                 headers[existingIdx] = "$trimmedKey: $value"
+                // 移除同名的其余重复头，避免残留旧值
+                var i = headers.size - 1
+                while (i > existingIdx) {
+                    if (headerNameEquals(headers[i], trimmedKey)) {
+                        headers.removeAt(i)
+                    }
+                    i--
+                }
             } else {
                 headers.add("$trimmedKey: $value")
             }
@@ -312,7 +362,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
 
         val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
         currentCoroutineContext().ensureActive()
-        val response = api.http().sendRequest(request)
+        val response = withContext(Dispatchers.IO) { api.http().sendRequest(request) }
         if (sendToRepeater) {
             api.repeater().sendToRepeater(request, repeaterTabName)
         }
@@ -350,7 +400,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
 
         val request = HttpRequest.http2Request(toMontoyaService(), headerList, requestBody)
         currentCoroutineContext().ensureActive()
-        val response = api.http().sendRequest(request, HttpMode.HTTP_2)
+        val response = withContext(Dispatchers.IO) { api.http().sendRequest(request, HttpMode.HTTP_2) }
 
         formatHttpResponse(response, maxResponseLength)
     }
@@ -398,29 +448,26 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         api.logging().logToOutput("MCP HTTP/1.1 batch (${prepared.size} requests): $targetHostname:$targetPort")
         val montoyaRequests = prepared.map { (_, raw) -> HttpRequest.httpRequest(service, raw) }
         currentCoroutineContext().ensureActive()
-        val responses = api.http().sendRequests(montoyaRequests, HttpMode.HTTP_1)
+        val responses = withContext(Dispatchers.IO) { api.http().sendRequests(montoyaRequests, HttpMode.HTTP_1) }
 
         val analyzer = runCatching { api.http().createResponseVariationsAnalyzer() }.getOrNull()
         val safePreview = previewLength.coerceIn(0, 5_000)
 
         val items = responses.mapIndexed { index, rr ->
-            val resp = rr.response()
+            val resp = rr?.response()
             if (resp != null) {
                 runCatching { analyzer?.updateWith(resp) }
             }
             val bodyPreview = if (safePreview == 0 || resp == null) {
                 null
+            } else if (isBinaryHttpResponse(resp)) {
+                "<binary body omitted: ${resp.body().length()} bytes>"
             } else {
-                val mime = runCatching { resp.statedMimeType() }.getOrNull()
-                if (mime != null && mime in BINARY_MIME_TYPES) {
-                    "<binary body omitted: ${resp.body().length()} bytes>"
+                val bodyText = resp.bodyToString()
+                if (bodyText.length > safePreview) {
+                    bodyText.take(safePreview) + "...[truncated]"
                 } else {
-                    val bodyText = resp.bodyToString()
-                    if (bodyText.length > safePreview) {
-                        bodyText.take(safePreview) + "...[truncated]"
-                    } else {
-                        bodyText
-                    }
+                    bodyText
                 }
             }
             BatchResponseSummary(
@@ -428,7 +475,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
                 payload = prepared.getOrNull(index)?.first,
                 statusCode = resp?.statusCode()?.toInt(),
                 responseLength = resp?.toByteArray()?.length() ?: 0,
-                mimeType = resp?.let { runCatching { it.statedMimeType().name }.getOrNull() },
+                mimeType = resp?.let { runCatching { it.mimeType()?.name }.getOrNull() },
                 location = resp?.headerValue("Location"),
                 contentType = resp?.headerValue("Content-Type"),
                 bodyPreview = bodyPreview
@@ -483,7 +530,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         api.logging().logToOutput("MCP replaying proxy history item #$id -> ${service.host()}:${service.port()}")
         val request = HttpRequest.httpRequest(service, mutatedContent)
         currentCoroutineContext().ensureActive()
-        val response = api.http().sendRequest(request)
+        val response = withContext(Dispatchers.IO) { api.http().sendRequest(request) }
         if (sendToRepeater) {
             api.repeater().sendToRepeater(request, repeaterTabName)
         }
@@ -647,7 +694,13 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
             "Valid severity: HIGH, MEDIUM, LOW, INFORMATION. Valid confidence: CERTAIN, FIRM, TENTATIVE. " +
             "Optionally attach a Proxy HTTP history item by proxyHistoryId as evidence."
         ) {
-            val parsedSeverity = AuditIssueSeverity.entries.firstOrNull { it.name.equals(severity.trim(), ignoreCase = true) }
+            val allowedSeverities = listOf(
+                AuditIssueSeverity.HIGH,
+                AuditIssueSeverity.MEDIUM,
+                AuditIssueSeverity.LOW,
+                AuditIssueSeverity.INFORMATION
+            )
+            val parsedSeverity = allowedSeverities.firstOrNull { it.name.equals(severity.trim(), ignoreCase = true) }
                 ?: return@mcpTool "Invalid severity '$severity'. Valid values: HIGH, MEDIUM, LOW, INFORMATION"
             val parsedConfidence = AuditIssueConfidence.entries.firstOrNull { it.name.equals(confidence.trim(), ignoreCase = true) }
                 ?: return@mcpTool "Invalid confidence '$confidence'. Valid values: CERTAIN, FIRM, TENTATIVE"
@@ -686,29 +739,39 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
                 BuiltInAuditConfiguration.LEGACY_PASSIVE_AUDIT_CHECKS
             }
             val ids = proxyHistoryIds.orEmpty()
-            val targetUrls = urls.orEmpty()
+            val targetUrls = urls.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
             if (ids.isEmpty() && targetUrls.isEmpty()) {
                 return@mcpTool "Provide at least one entry in 'proxyHistoryIds' or 'urls'"
             }
 
-            val audit = api.scanner().startAudit(AuditConfiguration.auditConfiguration(builtIn))
-            var addedCount = 0
+            // 先解析并验证目标，避免全部 ID 无效时在 Dashboard 创建空的僵尸 Audit 任务
+            val resolvedHistory = mutableListOf<ProxyHttpRequestResponse>()
             val missingIds = mutableListOf<Int>()
-
             ids.forEach { historyId ->
                 val item = findProxyHistoryById(api, historyId)
-                val req = item?.request()
-                if (item != null && req != null) {
-                    val resp = item.response()
-                    if (resp != null) {
-                        audit.addRequestResponse(MontoyaHttpRequestResponse.httpRequestResponse(req, resp))
-                    } else {
-                        audit.addRequest(req)
-                    }
-                    addedCount++
+                if (item != null && item.request() != null) {
+                    resolvedHistory.add(item)
                 } else {
                     missingIds.add(historyId)
                 }
+            }
+
+            if (resolvedHistory.isEmpty() && targetUrls.isEmpty()) {
+                return@mcpTool "No valid audit targets found (missing proxyHistoryIds: $missingIds)"
+            }
+
+            val audit = api.scanner().startAudit(AuditConfiguration.auditConfiguration(builtIn))
+            var addedCount = 0
+
+            resolvedHistory.forEach { item ->
+                val req = item.request()
+                val resp = item.response()
+                if (resp != null) {
+                    audit.addRequestResponse(MontoyaHttpRequestResponse.httpRequestResponse(req, resp))
+                } else {
+                    audit.addRequest(req)
+                }
+                addedCount++
             }
 
             targetUrls.forEach { url ->
@@ -723,18 +786,43 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         mcpTool<StartScannerCrawl>(
             "Starts a Burp Scanner crawl from one or more seed URLs."
         ) {
-            if (seedUrls.isEmpty()) {
+            val cleanedUrls = seedUrls.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleanedUrls.isEmpty()) {
                 return@mcpTool "seedUrls must not be empty"
             }
-            val crawl = api.scanner().startCrawl(CrawlConfiguration.crawlConfiguration(*seedUrls.toTypedArray()))
-            "Started scanner crawl for ${seedUrls.size} seed URL(s). Status: ${crawl.statusMessage()}"
+            val crawl = api.scanner().startCrawl(CrawlConfiguration.crawlConfiguration(*cleanedUrls.toTypedArray()))
+            "Started scanner crawl for ${cleanedUrls.size} seed URL(s). Status: ${crawl.statusMessage()}"
         }
 
         mcpTool<ExportScannerReport>(
-            "Exports current Burp Scanner issues to an HTML or XML report file on the Burp host."
+            "Exports current Burp Scanner issues to an HTML or XML report file on the Burp host. " +
+            "File extension must match the format (.html/.htm or .xml). Existing files are not overwritten unless overwrite=true."
         ) {
             val reportFormat = ReportFormat.entries.firstOrNull { it.name.equals(format.trim(), ignoreCase = true) }
                 ?: return@mcpTool "Invalid format '$format'. Valid values: HTML, XML"
+
+            val rawPath = outputPath.trim()
+            if (rawPath.isEmpty() || rawPath.contains('\u0000')) {
+                return@mcpTool "Invalid outputPath"
+            }
+
+            val lowerPath = rawPath.lowercase()
+            val validExt = when (reportFormat) {
+                ReportFormat.HTML -> lowerPath.endsWith(".html") || lowerPath.endsWith(".htm")
+                ReportFormat.XML -> lowerPath.endsWith(".xml")
+            }
+            if (!validExt) {
+                val expectedExt = if (reportFormat == ReportFormat.HTML) ".html/.htm" else ".xml"
+                return@mcpTool "outputPath must end with $expectedExt for ${reportFormat.name} report format"
+            }
+
+            val targetPath = Path.of(rawPath).toAbsolutePath().normalize()
+            if (Files.isDirectory(targetPath)) {
+                return@mcpTool "outputPath points to an existing directory: $targetPath"
+            }
+            if (Files.exists(targetPath) && !overwrite) {
+                return@mcpTool "File already exists: $targetPath (pass overwrite=true to replace it)"
+            }
 
             val issues = if (!urlPrefix.isNullOrBlank()) {
                 api.siteMap().issues(SiteMapFilter.prefixFilter(urlPrefix))
@@ -746,7 +834,6 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
                 return@mcpTool "No matching scanner issues found to export"
             }
 
-            val targetPath = Path.of(outputPath).toAbsolutePath().normalize()
             targetPath.parent?.let { Files.createDirectories(it) }
             api.scanner().generateReport(issues, reportFormat, targetPath)
             "Exported ${issues.size} scanner issue(s) as ${reportFormat.name} to $targetPath"
@@ -1288,7 +1375,8 @@ data class StartScannerCrawl(
 data class ExportScannerReport(
     val outputPath: String,
     val format: String = "HTML",
-    val urlPrefix: String? = null
+    val urlPrefix: String? = null,
+    val overwrite: Boolean = false
 )
 
 @Serializable

@@ -13,6 +13,9 @@ import burp.api.montoya.http.message.responses.HttpResponse
 import burp.api.montoya.logging.Logging
 import burp.api.montoya.persistence.PersistedObject
 import burp.api.montoya.proxy.ProxyHttpRequestResponse
+import burp.api.montoya.scanner.audit.issues.AuditIssue
+import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence
+import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -28,10 +31,13 @@ import net.portswigger.mcp.STREAMABLE_HTTP_PATH
 import net.portswigger.mcp.ServerState
 import net.portswigger.mcp.TestSseMcpClient
 import net.portswigger.mcp.config.McpConfig
+import net.portswigger.mcp.config.components.ToolsetPanel
 import net.portswigger.mcp.schema.asInputSchema
+import net.portswigger.mcp.schema.toSerializableForm
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.net.ServerSocket
+import java.nio.file.Files
 import java.util.Optional
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -271,10 +277,116 @@ class EnhancedToolsTest {
             )?.content?.first() as TextContent).text
             assertTrue(setCookieRes.contains("Set cookie 'role'"))
             verify { api.http().cookieJar().setCookie("role", "admin", "/api", "target.test", null) }
+
+            // 9. Unknown extra JSON fields are tolerated by toolArgumentsJson
+            val tolerantScope = (client.callTool(
+                "manage_scope",
+                mapOf("action" to "check", "url" to "https://target.test/api/login", "extraUnknownKey" to "ignored")
+            )?.content?.first() as TextContent).text
+            assertTrue(tolerantScope.contains("IN target scope"))
+
+            // 10. start_scanner_audit does not leak empty audit when all IDs are missing
+            val emptyAuditRes = (client.callTool(
+                "start_scanner_audit",
+                mapOf("proxyHistoryIds" to listOf(9999))
+            )?.content?.first() as TextContent).text
+            assertTrue(emptyAuditRes.contains("No valid audit targets"))
+            verify(exactly = 0) { api.scanner().startAudit(any()) }
+
+            // 11. export_scanner_report enforces extension & overwrite guard
+            val badExtRes = (client.callTool(
+                "export_scanner_report",
+                mapOf("outputPath" to "/tmp/not-a-report.bashrc", "format" to "HTML")
+            )?.content?.first() as TextContent).text
+            assertTrue(badExtRes.contains("must end with .html/.htm"))
+
+            val existingTemp = Files.createTempFile("burp-report-test", ".html")
+            try {
+                val noOverwriteRes = (client.callTool(
+                    "export_scanner_report",
+                    mapOf("outputPath" to existingTemp.toString(), "format" to "HTML")
+                )?.content?.first() as TextContent).text
+                assertTrue(noOverwriteRes.contains("File already exists"))
+            } finally {
+                Files.deleteIfExists(existingTemp)
+            }
+
+            // 12. add_audit_issue rejects FALSE_POSITIVE
+            val badSevRes = (client.callTool(
+                "add_audit_issue",
+                mapOf(
+                    "name" to "Test",
+                    "detail" to "Detail",
+                    "baseUrl" to "https://target.test/",
+                    "severity" to "FALSE_POSITIVE"
+                )
+            )?.content?.first() as TextContent).text
+            assertTrue(badSevRes.contains("Invalid severity"))
         } finally {
             client.close()
             manager.shutdown()
         }
+    }
+
+    @Test
+    fun `review regressions - binary content types, duplicate headers, null AuditIssue fields, and ToolsetPanel UI`() {
+        // Binary detection covers application/pdf and application/octet-stream even if mimeType is NONE
+        val pdfResp = mockk<HttpResponse>(relaxed = true)
+        every { pdfResp.mimeType() } returns MimeType.NONE
+        every { pdfResp.headerValue("Content-Type") } returns "application/pdf; charset=binary"
+        every { pdfResp.body() } returns mockByteArray(4096)
+        every { pdfResp.toString() } returns "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7..."
+        assertTrue(isBinaryHttpResponse(pdfResp))
+
+        val pdfPair = mockk<HttpRequestResponse>(relaxed = true)
+        every { pdfPair.response() } returns pdfResp
+        val formattedPdf = formatHttpResponse(pdfPair)
+        assertTrue(formattedPdf.contains("<binary response body omitted: 4096 bytes"))
+
+        // Text response uses response only (does not mix huge request into maxResponseLength quota)
+        val textResp = mockk<HttpResponse>(relaxed = true)
+        every { textResp.mimeType() } returns MimeType.JSON
+        every { textResp.headerValue("Content-Type") } returns "application/json"
+        every { textResp.toString() } returns "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}"
+        val textPair = mockk<HttpRequestResponse>(relaxed = true)
+        every { textPair.response() } returns textResp
+        every { textPair.toString() } returns "HUGE_REQUEST_PREFIX\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{\"ok\":true}"
+        assertEquals("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}", formatHttpResponse(textPair))
+
+        // Duplicate headers are deduplicated on setHeaders & spaced Transfer-Encoding is respected
+        val dupReq = "POST /a HTTP/1.1\r\nHost: t\r\nX-Role: user\r\nX-Role: guest\r\n\r\nhi"
+        val mutated = mutateRawHttpRequest(dupReq, setHeaders = mapOf("X-Role" to "admin"))
+        assertEquals(1, Regex("(?i)X-Role:").findAll(mutated).count())
+        assertTrue(mutated.contains("X-Role: admin"))
+
+        val spacedChunked = "POST /a HTTP/1.1\r\nHost: t\r\nTransfer-Encoding : chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n"
+        assertEquals(spacedChunked, updateContentLengthIfNeeded(spacedChunked))
+
+        // AuditIssue.toSerializableForm safely handles null httpService and null definition
+        val nullServiceIssue = mockk<AuditIssue>(relaxed = true)
+        every { nullServiceIssue.name() } returns "Custom Finding"
+        every { nullServiceIssue.detail() } returns "Details"
+        every { nullServiceIssue.remediation() } returns null
+        every { nullServiceIssue.httpService() } returns null
+        every { nullServiceIssue.baseUrl() } returns "https://target.test/"
+        every { nullServiceIssue.severity() } returns AuditIssueSeverity.HIGH
+        every { nullServiceIssue.confidence() } returns AuditIssueConfidence.CERTAIN
+        every { nullServiceIssue.requestResponses() } returns emptyList()
+        every { nullServiceIssue.collaboratorInteractions() } returns emptyList()
+        every { nullServiceIssue.definition() } returns null
+
+        val serializedIssue = nullServiceIssue.toSerializableForm()
+        assertNull(serializedIssue.httpService)
+        assertEquals("Custom Finding", serializedIssue.definition.id)
+
+        // ToolsetPanel constructs cleanly and handles updateUI() without NPE
+        val storage = mockk<PersistedObject>(relaxed = true)
+        val logging = mockk<Logging>(relaxed = true)
+        every { storage.getBoolean(any()) } returns false
+        every { storage.getString("_apiToken") } returns "tok"
+        val config = McpConfig(storage, logging)
+        val panel = ToolsetPanel(config, BurpSuiteEdition.PROFESSIONAL)
+        assertDoesNotThrow { panel.updateUI() }
     }
 
     @Test

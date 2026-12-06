@@ -34,20 +34,26 @@ class ToolsetPanel(
 
     private val tableModel = ToolsetTableModel()
     private val toolTable = JTable(tableModel)
+    private var tableScroll: JScrollPane? = null
+    private var detailPanel: JPanel? = null
 
     private val detailTitleLabel = JLabel("Select a tool to inspect details")
     private val detailTextArea = JTextArea(2, 40)
     private val copyNameButton = Design.createOutlinedButton("Copy Tool Name")
+    private var uiInitialized = false
 
     init {
-        updateColors()
         buildUi()
+        uiInitialized = true
+        updateColors()
         refresh()
     }
 
     override fun updateUI() {
         super.updateUI()
-        updateColors()
+        if (uiInitialized) {
+            updateColors()
+        }
     }
 
     private fun updateColors() {
@@ -56,6 +62,21 @@ class ToolsetPanel(
             BorderFactory.createLineBorder(Design.Colors.outlineVariant, 1),
             BorderFactory.createEmptyBorder(Design.Spacing.MD, Design.Spacing.MD, Design.Spacing.MD, Design.Spacing.MD)
         )
+        countLabel.foreground = Design.Colors.onSurfaceVariant
+        tableScroll?.apply {
+            border = BorderFactory.createLineBorder(Design.Colors.outlineVariant, 1)
+            viewport.background = Design.Colors.listBackground
+        }
+        detailPanel?.apply {
+            background = Design.Colors.listBackground
+            border = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(Design.Colors.outlineVariant, 1),
+                BorderFactory.createEmptyBorder(Design.Spacing.SM, Design.Spacing.SM, Design.Spacing.SM, Design.Spacing.SM)
+            )
+        }
+        detailTitleLabel.foreground = Design.Colors.onSurface
+        detailTextArea.foreground = Design.Colors.onSurfaceVariant
+        toolTable.repaint()
     }
 
     private fun buildUi() {
@@ -150,21 +171,23 @@ class ToolsetPanel(
             }
         }
 
-        val tableScroll = JScrollPane(toolTable).apply {
+        val scroll = JScrollPane(toolTable).apply {
             border = BorderFactory.createLineBorder(Design.Colors.outlineVariant, 1)
             viewport.background = Design.Colors.listBackground
             verticalScrollBar.unitIncrement = 16
         }
-        add(tableScroll, BorderLayout.CENTER)
+        tableScroll = scroll
+        add(scroll, BorderLayout.CENTER)
 
         // 底部选中工具详情栏
-        val detailPanel = JPanel(BorderLayout(Design.Spacing.SM, Design.Spacing.SM)).apply {
+        val detail = JPanel(BorderLayout(Design.Spacing.SM, Design.Spacing.SM)).apply {
             background = Design.Colors.listBackground
             border = BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(Design.Colors.outlineVariant, 1),
                 BorderFactory.createEmptyBorder(Design.Spacing.SM, Design.Spacing.SM, Design.Spacing.SM, Design.Spacing.SM)
             )
         }
+        detailPanel = detail
 
         val detailHeader = JPanel(BorderLayout(Design.Spacing.SM, 0)).apply {
             isOpaque = false
@@ -195,9 +218,9 @@ class ToolsetPanel(
             border = null
         }
 
-        detailPanel.add(detailHeader, BorderLayout.NORTH)
-        detailPanel.add(detailTextArea, BorderLayout.CENTER)
-        add(detailPanel, BorderLayout.SOUTH)
+        detail.add(detailHeader, BorderLayout.NORTH)
+        detail.add(detailTextArea, BorderLayout.CENTER)
+        add(detail, BorderLayout.SOUTH)
     }
 
     fun refresh() {

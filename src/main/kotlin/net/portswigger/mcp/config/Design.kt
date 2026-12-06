@@ -28,7 +28,19 @@ object Design {
         val listSelectionBackground: Color get() = UIManager.getColor("List.selectionBackground") ?: Color(0xE3F2FD)
         val listSelectionForeground: Color get() = UIManager.getColor("List.selectionForeground") ?: Color(0x1976D2)
         val listHoverBackground: Color get() = UIManager.getColor("List.hoverBackground") ?: Color(0xF0F8FF)
-        val listAlternatingBackground: Color get() = UIManager.getColor("List.alternateRowColor") ?: Color(0xFAFAFA)
+        val listAlternatingBackground: Color
+            get() {
+                UIManager.getColor("List.alternateRowColor")?.let { return it }
+                val base = listBackground
+                // 按当前主题底色亮度动态微调斑马纹，避免 Dark 主题下出现白底白字
+                val luminance = (0.299 * base.red + 0.587 * base.green + 0.114 * base.blue)
+                val delta = if (luminance < 128) 12 else -8
+                return Color(
+                    (base.red + delta).coerceIn(0, 255),
+                    (base.green + delta).coerceIn(0, 255),
+                    (base.blue + delta).coerceIn(0, 255)
+                )
+            }
         val listBorder: Color get() = UIManager.getColor("List.border") ?: Color(0xDDDDDD)
     }
 
