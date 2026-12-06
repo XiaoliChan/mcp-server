@@ -81,8 +81,8 @@ class InstallationPanel(
         }
         val previewScroll = JScrollPane(directConfigPreview).apply {
             alignmentX = LEFT_ALIGNMENT
-            preferredSize = Dimension(420, 210)
-            maximumSize = Dimension(Int.MAX_VALUE, 230)
+            preferredSize = Dimension(380, 170)
+            maximumSize = Dimension(Int.MAX_VALUE, 190)
             border = BorderFactory.createLineBorder(Design.Colors.listBorder, 1)
         }
         add(previewScroll)

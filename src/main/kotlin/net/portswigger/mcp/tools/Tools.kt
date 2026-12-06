@@ -5,6 +5,7 @@ import burp.api.montoya.burpsuite.TaskExecutionEngine.TaskExecutionEngineState.P
 import burp.api.montoya.burpsuite.TaskExecutionEngine.TaskExecutionEngineState.RUNNING
 import burp.api.montoya.collaborator.InteractionFilter
 import burp.api.montoya.core.BurpSuiteEdition
+import burp.api.montoya.core.ByteArray as MontoyaByteArray
 import burp.api.montoya.core.HighlightColor
 import burp.api.montoya.http.HttpMode
 import burp.api.montoya.http.HttpService
@@ -13,6 +14,13 @@ import burp.api.montoya.http.message.HttpRequestResponse as MontoyaHttpRequestRe
 import burp.api.montoya.http.message.MimeType
 import burp.api.montoya.http.message.requests.HttpRequest
 import burp.api.montoya.proxy.ProxyHttpRequestResponse
+import burp.api.montoya.scanner.AuditConfiguration
+import burp.api.montoya.scanner.BuiltInAuditConfiguration
+import burp.api.montoya.scanner.CrawlConfiguration
+import burp.api.montoya.scanner.ReportFormat
+import burp.api.montoya.scanner.audit.issues.AuditIssue
+import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence
+import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity
 import burp.api.montoya.sitemap.SiteMapFilter
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +41,9 @@ import net.portswigger.mcp.security.DataAccessType
 import net.portswigger.mcp.security.HttpRequestSecurity
 import net.portswigger.mcp.security.filterConfigCredentials
 import java.awt.KeyboardFocusManager
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.ZonedDateTime
 import java.util.regex.Pattern
 import javax.swing.JTextArea
 
@@ -285,7 +296,8 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
     mcpTool<SendHttp1Request>(
         "Issues an HTTP/1.1 request and returns the response. " +
         "Automatically recalculates Content-Length by default (set autoUpdateContentLength=false for smuggling tests). " +
-        "Large or binary responses are safely truncated (default maxResponseLength=20000)."
+        "Large or binary responses are safely truncated (default maxResponseLength=20000). " +
+        "Set sendToRepeater=true to also open the request in a new Repeater tab."
     ) {
         val allowed = HttpRequestSecurity.checkHttpRequestPermission(targetHostname, targetPort, config, content, api)
         if (!allowed) {
@@ -301,6 +313,9 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
         currentCoroutineContext().ensureActive()
         val response = api.http().sendRequest(request)
+        if (sendToRepeater) {
+            api.repeater().sendToRepeater(request, repeaterTabName)
+        }
 
         formatHttpResponse(response, maxResponseLength)
     }
@@ -340,10 +355,105 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         formatHttpResponse(response, maxResponseLength)
     }
 
+    mcpTool<SendHttp1RequestsBatch>(
+        "Sends a batch of HTTP/1.1 requests (up to 50) using either an explicit requests list or " +
+        "templateRequest + placeholder + payloads, then summarizes status codes, lengths, key headers, " +
+        "and ResponseVariationsAnalyzer diffs."
+    ) {
+        val rawEntries: List<Pair<String?, String>> = when {
+            !requests.isNullOrEmpty() -> requests.map { null to it }
+            !templateRequest.isNullOrBlank() && !payloads.isNullOrEmpty() -> {
+                if (placeholder.isEmpty() || !templateRequest.contains(placeholder)) {
+                    return@mcpTool "placeholder '$placeholder' was not found in templateRequest"
+                }
+                payloads.map { payload -> payload to templateRequest.replace(placeholder, payload) }
+            }
+
+            else -> return@mcpTool "Provide either non-empty 'requests' or both 'templateRequest' and 'payloads'"
+        }
+
+        if (rawEntries.size > 50) {
+            return@mcpTool "Batch size ${rawEntries.size} exceeds maximum limit of 50 requests"
+        }
+
+        val service = toMontoyaService()
+        val prepared = rawEntries.map { (payload, raw) ->
+            val normalized = normalizeHttpContent(raw)
+            val fixed = if (autoUpdateContentLength) updateContentLengthIfNeeded(normalized) else normalized
+            payload to fixed
+        }
+
+        val allowed = HttpRequestSecurity.checkHttpRequestPermission(
+            targetHostname,
+            targetPort,
+            config,
+            "Batch (${prepared.size} requests)\n${prepared.first().second}",
+            api
+        )
+        if (!allowed) {
+            api.logging().logToOutput("MCP batch HTTP request denied: $targetHostname:$targetPort")
+            return@mcpTool "Send HTTP request denied by Burp Suite"
+        }
+
+        api.logging().logToOutput("MCP HTTP/1.1 batch (${prepared.size} requests): $targetHostname:$targetPort")
+        val montoyaRequests = prepared.map { (_, raw) -> HttpRequest.httpRequest(service, raw) }
+        currentCoroutineContext().ensureActive()
+        val responses = api.http().sendRequests(montoyaRequests, HttpMode.HTTP_1)
+
+        val analyzer = runCatching { api.http().createResponseVariationsAnalyzer() }.getOrNull()
+        val safePreview = previewLength.coerceIn(0, 5_000)
+
+        val items = responses.mapIndexed { index, rr ->
+            val resp = rr.response()
+            if (resp != null) {
+                runCatching { analyzer?.updateWith(resp) }
+            }
+            val bodyPreview = if (safePreview == 0 || resp == null) {
+                null
+            } else {
+                val mime = runCatching { resp.statedMimeType() }.getOrNull()
+                if (mime != null && mime in BINARY_MIME_TYPES) {
+                    "<binary body omitted: ${resp.body().length()} bytes>"
+                } else {
+                    val bodyText = resp.bodyToString()
+                    if (bodyText.length > safePreview) {
+                        bodyText.take(safePreview) + "...[truncated]"
+                    } else {
+                        bodyText
+                    }
+                }
+            }
+            BatchResponseSummary(
+                index = index,
+                payload = prepared.getOrNull(index)?.first,
+                statusCode = resp?.statusCode()?.toInt(),
+                responseLength = resp?.toByteArray()?.length() ?: 0,
+                mimeType = resp?.let { runCatching { it.statedMimeType().name }.getOrNull() },
+                location = resp?.headerValue("Location"),
+                contentType = resp?.headerValue("Content-Type"),
+                bodyPreview = bodyPreview
+            )
+        }
+
+        val variantAttrs = analyzer?.let { runCatching { it.variantAttributes().map { a -> a.name }.sorted() }.getOrNull() }
+            ?: emptyList()
+        val invariantAttrs = analyzer?.let { runCatching { it.invariantAttributes().map { a -> a.name }.sorted() }.getOrNull() }
+            ?: emptyList()
+
+        Json.encodeToString(
+            BatchHttpResult(
+                totalSent = responses.size,
+                variantAttributes = variantAttrs,
+                invariantAttributes = invariantAttrs,
+                responses = items
+            )
+        )
+    }
+
     mcpTool<ReplayProxyHistoryItem>(
         "Replays an existing Proxy HTTP history item by id with optional differential mutations " +
         "(newMethod, newPath, setHeaders, removeHeaders, newBody, replaceInRequest). " +
-        "Ideal for IDOR, auth bypass, and parameter tampering without resending huge raw headers/cookies."
+        "Set sendToRepeater=true to also open the mutated request in a new Repeater tab."
     ) {
         val item = findProxyHistoryById(api, id)
             ?: return@mcpTool "Proxy HTTP history item with id=$id not found"
@@ -374,6 +484,9 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         val request = HttpRequest.httpRequest(service, mutatedContent)
         currentCoroutineContext().ensureActive()
         val response = api.http().sendRequest(request)
+        if (sendToRepeater) {
+            api.repeater().sendToRepeater(request, repeaterTabName)
+        }
 
         formatHttpResponse(response, maxResponseLength)
     }
@@ -394,6 +507,64 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         val fixedContent = normalizeHttpContent(content)
         val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
         api.intruder().sendToIntruder(request, tabName)
+    }
+
+    mcpTool<SendToOrganizer>(
+        "Archives an existing Proxy HTTP history item (by proxyHistoryId) or a raw HTTP request into Burp Organizer."
+    ) {
+        if (proxyHistoryId != null) {
+            val item = findProxyHistoryById(api, proxyHistoryId)
+                ?: return@mcpTool "Proxy HTTP history item with id=$proxyHistoryId not found"
+            val req = item.request() ?: return@mcpTool "Proxy HTTP history item #$proxyHistoryId has no request"
+            val resp = item.response()
+            if (resp != null) {
+                api.organizer().sendToOrganizer(MontoyaHttpRequestResponse.httpRequestResponse(req, resp))
+            } else {
+                api.organizer().sendToOrganizer(req)
+            }
+            "Sent proxy history item #$proxyHistoryId to Organizer"
+        } else {
+            val raw = content?.takeIf { it.isNotBlank() }
+                ?: return@mcpTool "Provide either 'proxyHistoryId' or 'content' with targetHostname/targetPort"
+            val host = targetHostname?.takeIf { it.isNotBlank() }
+                ?: return@mcpTool "'targetHostname' is required when sending raw content to Organizer"
+            val port = targetPort ?: if (usesHttps) 443 else 80
+            val fixed = normalizeHttpContent(raw)
+            val request = HttpRequest.httpRequest(HttpService.httpService(host, port, usesHttps), fixed)
+            api.organizer().sendToOrganizer(request)
+            "Sent HTTP request ($host:$port) to Organizer"
+        }
+    }
+
+    mcpTool<SendToComparer>(
+        "Sends raw text strings and/or Proxy HTTP history requests/responses (by proxyHistoryIds) to Burp Comparer."
+    ) {
+        val payloads = mutableListOf<MontoyaByteArray>()
+        items?.forEach { payloads.add(MontoyaByteArray.byteArray(it)) }
+
+        val targetPart = part.trim().lowercase()
+        proxyHistoryIds?.forEach { historyId ->
+            val item = findProxyHistoryById(api, historyId)
+                ?: return@mcpTool "Proxy HTTP history item with id=$historyId not found"
+            val bytes = when (targetPart) {
+                "request" -> item.request()?.toByteArray()
+                "response" -> item.response()?.toByteArray()
+                else -> return@mcpTool "Invalid part '$part'. Expected 'request' or 'response'"
+            } ?: return@mcpTool "Proxy HTTP history item #$historyId has no $targetPart"
+            payloads.add(bytes)
+        }
+
+        if (payloads.isEmpty()) {
+            return@mcpTool "Provide at least one entry in 'items' or 'proxyHistoryIds'"
+        }
+
+        api.comparer().sendToComparer(*payloads.toTypedArray())
+        "Sent ${payloads.size} item(s) to Comparer"
+    }
+
+    mcpTool<SendToDecoder>("Sends text content directly to Burp Decoder.") {
+        api.decoder().sendToDecoder(MontoyaByteArray.byteArray(content))
+        "Sent ${content.length} character(s) to Decoder"
     }
 
     mcpTool<UrlEncode>("URL encodes the input string") {
@@ -469,6 +640,116 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
     if (api.burpSuite().version().edition() == BurpSuiteEdition.PROFESSIONAL) {
         mcpPaginatedTool<GetScannerIssues>("Displays information about issues identified by the scanner") {
             api.siteMap().issues().asSequence().map { encodeHistoryItem(it.toSerializableForm(), maxLength = 10_000) }
+        }
+
+        mcpTool<AddAuditIssue>(
+            "Creates a custom AuditIssue in Burp SiteMap / Dashboard Issues. " +
+            "Valid severity: HIGH, MEDIUM, LOW, INFORMATION. Valid confidence: CERTAIN, FIRM, TENTATIVE. " +
+            "Optionally attach a Proxy HTTP history item by proxyHistoryId as evidence."
+        ) {
+            val parsedSeverity = AuditIssueSeverity.entries.firstOrNull { it.name.equals(severity.trim(), ignoreCase = true) }
+                ?: return@mcpTool "Invalid severity '$severity'. Valid values: HIGH, MEDIUM, LOW, INFORMATION"
+            val parsedConfidence = AuditIssueConfidence.entries.firstOrNull { it.name.equals(confidence.trim(), ignoreCase = true) }
+                ?: return@mcpTool "Invalid confidence '$confidence'. Valid values: CERTAIN, FIRM, TENTATIVE"
+
+            val evidence = if (proxyHistoryId != null) {
+                val item = findProxyHistoryById(api, proxyHistoryId)
+                    ?: return@mcpTool "Proxy HTTP history item with id=$proxyHistoryId not found"
+                val req = item.request() ?: return@mcpTool "Proxy HTTP history item #$proxyHistoryId has no request"
+                listOf(MontoyaHttpRequestResponse.httpRequestResponse(req, item.response()))
+            } else {
+                emptyList()
+            }
+
+            val issue = AuditIssue.auditIssue(
+                name,
+                detail,
+                remediation,
+                baseUrl,
+                parsedSeverity,
+                parsedConfidence,
+                background,
+                remediationBackground,
+                parsedSeverity,
+                evidence
+            )
+            api.siteMap().add(issue)
+            "Added AuditIssue '$name' ($parsedSeverity/$parsedConfidence) for $baseUrl (evidence=${evidence.size})"
+        }
+
+        mcpTool<StartScannerAudit>(
+            "Starts a Burp Scanner active or passive audit task against specified proxyHistoryIds and/or URLs."
+        ) {
+            val builtIn = if (active) {
+                BuiltInAuditConfiguration.LEGACY_ACTIVE_AUDIT_CHECKS
+            } else {
+                BuiltInAuditConfiguration.LEGACY_PASSIVE_AUDIT_CHECKS
+            }
+            val ids = proxyHistoryIds.orEmpty()
+            val targetUrls = urls.orEmpty()
+            if (ids.isEmpty() && targetUrls.isEmpty()) {
+                return@mcpTool "Provide at least one entry in 'proxyHistoryIds' or 'urls'"
+            }
+
+            val audit = api.scanner().startAudit(AuditConfiguration.auditConfiguration(builtIn))
+            var addedCount = 0
+            val missingIds = mutableListOf<Int>()
+
+            ids.forEach { historyId ->
+                val item = findProxyHistoryById(api, historyId)
+                val req = item?.request()
+                if (item != null && req != null) {
+                    val resp = item.response()
+                    if (resp != null) {
+                        audit.addRequestResponse(MontoyaHttpRequestResponse.httpRequestResponse(req, resp))
+                    } else {
+                        audit.addRequest(req)
+                    }
+                    addedCount++
+                } else {
+                    missingIds.add(historyId)
+                }
+            }
+
+            targetUrls.forEach { url ->
+                audit.addRequest(HttpRequest.httpRequestFromUrl(url))
+                addedCount++
+            }
+
+            val missingNote = if (missingIds.isNotEmpty()) " (missing proxyHistoryIds: $missingIds)" else ""
+            "Started ${if (active) "active" else "passive"} scanner audit with $addedCount target(s)$missingNote. Status: ${audit.statusMessage()}"
+        }
+
+        mcpTool<StartScannerCrawl>(
+            "Starts a Burp Scanner crawl from one or more seed URLs."
+        ) {
+            if (seedUrls.isEmpty()) {
+                return@mcpTool "seedUrls must not be empty"
+            }
+            val crawl = api.scanner().startCrawl(CrawlConfiguration.crawlConfiguration(*seedUrls.toTypedArray()))
+            "Started scanner crawl for ${seedUrls.size} seed URL(s). Status: ${crawl.statusMessage()}"
+        }
+
+        mcpTool<ExportScannerReport>(
+            "Exports current Burp Scanner issues to an HTML or XML report file on the Burp host."
+        ) {
+            val reportFormat = ReportFormat.entries.firstOrNull { it.name.equals(format.trim(), ignoreCase = true) }
+                ?: return@mcpTool "Invalid format '$format'. Valid values: HTML, XML"
+
+            val issues = if (!urlPrefix.isNullOrBlank()) {
+                api.siteMap().issues(SiteMapFilter.prefixFilter(urlPrefix))
+            } else {
+                api.siteMap().issues()
+            }
+
+            if (issues.isEmpty()) {
+                return@mcpTool "No matching scanner issues found to export"
+            }
+
+            val targetPath = Path.of(outputPath).toAbsolutePath().normalize()
+            targetPath.parent?.let { Files.createDirectories(it) }
+            api.scanner().generateReport(issues, reportFormat, targetPath)
+            "Exported ${issues.size} scanner issue(s) as ${reportFormat.name} to $targetPath"
         }
 
         val collaboratorClient by lazy { api.collaborator().createClient() }
@@ -737,6 +1018,55 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         }
     }
 
+    mcpTool<GetCookieJar>(
+        "Lists cookies stored in Burp's global Cookie Jar. Optionally filter by domain substring."
+    ) {
+        val filter = domainFilter?.trim()?.takeIf { it.isNotEmpty() }
+        val cookies = api.http().cookieJar().cookies()
+            .filter { filter == null || it.domain().contains(filter, ignoreCase = true) }
+            .map { cookie ->
+                CookieJarEntry(
+                    name = cookie.name(),
+                    value = cookie.value(),
+                    domain = cookie.domain(),
+                    path = cookie.path(),
+                    expiration = cookie.expiration().orElse(null)?.toString()
+                )
+            }
+        Json.encodeToString(cookies)
+    }
+
+    mcpTool<SetCookieJarCookie>(
+        "Adds or updates a cookie in Burp's global Cookie Jar. " +
+        "Optional expirationIso accepts ISO-8601 ZonedDateTime (e.g. 2027-01-01T00:00:00Z)."
+    ) {
+        val expiration = expirationIso?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            runCatching { ZonedDateTime.parse(raw) }.getOrElse {
+                return@mcpTool "Invalid expirationIso '$raw'. Expected ISO-8601 ZonedDateTime such as 2027-01-01T00:00:00Z"
+            }
+        }
+        api.http().cookieJar().setCookie(name, value, path, domain, expiration)
+        "Set cookie '$name' for domain='$domain' path='$path'"
+    }
+
+    mcpTool(
+        "get_project_info",
+        "Returns current Burp Suite version, edition, project name/ID, proxy intercept state, and active MCP tool count."
+    ) {
+        val version = api.burpSuite().version()
+        val edition = version.edition()
+        val info = ProjectInfoSummary(
+            burpVersion = version.toString(),
+            edition = edition.name,
+            projectName = runCatching { api.project().name() }.getOrDefault(""),
+            projectId = runCatching { api.project().id() }.getOrDefault(""),
+            interceptEnabled = runCatching { api.proxy().isInterceptEnabled() }.getOrDefault(false),
+            configEditingEnabled = config.configEditingTooling,
+            activeToolCount = ToolCatalog.toolsForEdition(edition).size
+        )
+        Json.encodeToString(info)
+    }
+
     mcpTool<SetTaskExecutionEngineState>("Sets the state of Burp's task execution engine (paused or unpaused)") {
         api.burpSuite().taskExecutionEngine().state = if (running) RUNNING else PAUSED
 
@@ -804,8 +1134,43 @@ data class SendHttp1Request(
     override val targetPort: Int,
     override val usesHttps: Boolean,
     val autoUpdateContentLength: Boolean = true,
-    val maxResponseLength: Int = 20_000
+    val maxResponseLength: Int = 20_000,
+    val sendToRepeater: Boolean = false,
+    val repeaterTabName: String? = null
 ) : HttpServiceParams
+
+@Serializable
+data class SendHttp1RequestsBatch(
+    override val targetHostname: String,
+    override val targetPort: Int,
+    override val usesHttps: Boolean,
+    val requests: List<String>? = null,
+    val templateRequest: String? = null,
+    val placeholder: String = "FUZZ",
+    val payloads: List<String>? = null,
+    val autoUpdateContentLength: Boolean = true,
+    val previewLength: Int = 500
+) : HttpServiceParams
+
+@Serializable
+data class BatchResponseSummary(
+    val index: Int,
+    val payload: String? = null,
+    val statusCode: Int? = null,
+    val responseLength: Int = 0,
+    val mimeType: String? = null,
+    val location: String? = null,
+    val contentType: String? = null,
+    val bodyPreview: String? = null
+)
+
+@Serializable
+data class BatchHttpResult(
+    val totalSent: Int,
+    val variantAttributes: List<String>,
+    val invariantAttributes: List<String>,
+    val responses: List<BatchResponseSummary>
+)
 
 @Serializable
 data class SendHttp2Request(
@@ -828,13 +1193,102 @@ data class ReplayProxyHistoryItem(
     val newBody: String? = null,
     val replaceInRequest: Map<String, String>? = null,
     val autoUpdateContentLength: Boolean = true,
-    val maxResponseLength: Int = 20_000
+    val maxResponseLength: Int = 20_000,
+    val sendToRepeater: Boolean = false,
+    val repeaterTabName: String? = null
 )
 
 @Serializable
 data class ManageScope(
     val action: String,
     val url: String
+)
+
+@Serializable
+data class GetCookieJar(
+    val domainFilter: String? = null
+)
+
+@Serializable
+data class CookieJarEntry(
+    val name: String,
+    val value: String,
+    val domain: String,
+    val path: String,
+    val expiration: String? = null
+)
+
+@Serializable
+data class SetCookieJarCookie(
+    val name: String,
+    val value: String,
+    val domain: String,
+    val path: String = "/",
+    val expirationIso: String? = null
+)
+
+@Serializable
+data class ProjectInfoSummary(
+    val burpVersion: String,
+    val edition: String,
+    val projectName: String,
+    val projectId: String,
+    val interceptEnabled: Boolean,
+    val configEditingEnabled: Boolean,
+    val activeToolCount: Int
+)
+
+@Serializable
+data class SendToOrganizer(
+    val proxyHistoryId: Int? = null,
+    val content: String? = null,
+    val targetHostname: String? = null,
+    val targetPort: Int? = null,
+    val usesHttps: Boolean = true
+)
+
+@Serializable
+data class SendToComparer(
+    val items: List<String>? = null,
+    val proxyHistoryIds: List<Int>? = null,
+    val part: String = "response"
+)
+
+@Serializable
+data class SendToDecoder(
+    val content: String
+)
+
+@Serializable
+data class AddAuditIssue(
+    val name: String,
+    val detail: String,
+    val baseUrl: String,
+    val severity: String = "MEDIUM",
+    val confidence: String = "FIRM",
+    val remediation: String? = null,
+    val background: String? = null,
+    val remediationBackground: String? = null,
+    val proxyHistoryId: Int? = null
+)
+
+@Serializable
+data class StartScannerAudit(
+    val proxyHistoryIds: List<Int>? = null,
+    val urls: List<String>? = null,
+    val active: Boolean = true
+)
+
+@Serializable
+data class StartScannerCrawl(
+    val seedUrls: List<String>
+)
+
+@Serializable
+data class ExportScannerReport(
+    val outputPath: String,
+    val format: String = "HTML",
+    val urlPrefix: String? = null
 )
 
 @Serializable

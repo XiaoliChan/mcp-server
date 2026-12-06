@@ -1,27 +1,37 @@
 package net.portswigger.mcp.config
 
+import burp.api.montoya.core.BurpSuiteEdition
 import io.ktor.util.network.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import net.portswigger.mcp.KtorServerManager
 import net.portswigger.mcp.ServerState
 import net.portswigger.mcp.Swing
 import net.portswigger.mcp.config.components.*
 import java.awt.BorderLayout
-import java.awt.Component.CENTER_ALIGNMENT
-import java.awt.GridBagLayout
+import java.awt.FlowLayout
 import javax.swing.*
-import javax.swing.Box.*
+import javax.swing.Box.createVerticalGlue
+import javax.swing.Box.createVerticalStrut
 import javax.swing.JOptionPane.ERROR_MESSAGE
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 
-class ConfigUi(private val config: McpConfig) {
+class ConfigUi(
+    private val config: McpConfig,
+    private val edition: BurpSuiteEdition = BurpSuiteEdition.PROFESSIONAL
+) {
 
     private val panel = JPanel(BorderLayout())
     val component: JComponent get() = panel
 
     private val listenerHandles = mutableListOf<ListenerHandle>()
+
+    private val statusBadgeLabel = JLabel("Stopped").apply {
+        font = Design.Typography.labelMedium
+        foreground = Design.Colors.onSurfaceVariant
+    }
 
     private val enabledToggle: ToggleSwitch = Design.createToggleSwitch(false) { enabled ->
         if (suppressToggleEvents) return@createToggleSwitch
@@ -48,6 +58,7 @@ class ConfigUi(private val config: McpConfig) {
     private lateinit var serverConfigurationPanel: ServerConfigurationPanel
     private lateinit var advancedOptionsPanel: AdvancedOptionsPanel
     private lateinit var installationPanel: InstallationPanel
+    private lateinit var toolsetPanel: ToolsetPanel
 
     private var toggleListener: ((Boolean) -> Unit)? = null
     private var suppressToggleEvents: Boolean = false
@@ -70,10 +81,13 @@ class ConfigUi(private val config: McpConfig) {
     }
 
     private fun initializeComponents() {
+        toolsetPanel = ToolsetPanel(config = config, edition = edition)
+
         serverConfigurationPanel = ServerConfigurationPanel(
             config = config,
             enabledToggle = enabledToggle,
-            validationErrorLabel = validationErrorLabel
+            validationErrorLabel = validationErrorLabel,
+            onConfigEditingChanged = { toolsetPanel.refresh() }
         )
 
         advancedOptionsPanel = AdvancedOptionsPanel(
@@ -128,23 +142,37 @@ class ConfigUi(private val config: McpConfig) {
             }
 
             when (state) {
-                ServerState.Starting, ServerState.Stopping -> {
+                ServerState.Starting -> {
                     enabledToggle.isEnabled = false
+                    statusBadgeLabel.text = "Starting..."
+                    statusBadgeLabel.foreground = Design.Colors.warning
+                }
+
+                ServerState.Stopping -> {
+                    enabledToggle.isEnabled = false
+                    statusBadgeLabel.text = "Stopping..."
+                    statusBadgeLabel.foreground = Design.Colors.warning
                 }
 
                 ServerState.Running -> {
                     enabledToggle.isEnabled = true
                     enabledToggle.setState(true, animate = false)
+                    statusBadgeLabel.text = "Running"
+                    statusBadgeLabel.foreground = Design.Colors.primary
                 }
 
                 ServerState.Stopped -> {
                     enabledToggle.isEnabled = true
                     enabledToggle.setState(false, animate = false)
+                    statusBadgeLabel.text = "Stopped"
+                    statusBadgeLabel.foreground = Design.Colors.onSurfaceVariant
                 }
 
                 is ServerState.Failed -> {
                     enabledToggle.isEnabled = true
                     enabledToggle.setState(false, animate = false)
+                    statusBadgeLabel.text = "Failed"
+                    statusBadgeLabel.foreground = Design.Colors.error
 
                     val friendlyMessage = when (state.exception) {
                         is UnresolvedAddressException -> "Unable to resolve address"
@@ -162,39 +190,58 @@ class ConfigUi(private val config: McpConfig) {
     }
 
     private fun buildUi() {
-        val leftPanel = JPanel(GridBagLayout())
-
-        val headerBox = createVerticalBox().apply {
-            add(JLabel("Burp MCP Server").apply {
-                font = Design.Typography.headlineMedium
-                foreground = Design.Colors.onSurface
-                alignmentX = CENTER_ALIGNMENT
-            })
-            add(createVerticalStrut(Design.Spacing.MD))
-            add(JLabel("Burp MCP Server exposes Burp tooling to AI clients.").apply {
-                font = Design.Typography.bodyLarge
-                foreground = Design.Colors.onSurfaceVariant
-                alignmentX = CENTER_ALIGNMENT
-            })
-            add(createVerticalStrut(Design.Spacing.MD))
-            add(
-                Anchor(
-                    text = "Learn more about the Model Context Protocol",
-                    url = "https://modelcontextprotocol.io/introduction"
-                ).apply { alignmentX = CENTER_ALIGNMENT })
-        }
-
-        leftPanel.add(headerBox)
-
-        val rightPanelContent = JPanel().apply {
+        // 左侧紧凑配置区：顶部状态栏 + 三个配置卡片，消除原左半屏大面积留白
+        val leftConfigContent = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             background = Design.Colors.surface
-            border = BorderFactory.createEmptyBorder(
-                Design.Spacing.LG, Design.Spacing.LG, Design.Spacing.LG, Design.Spacing.LG
-            )
         }
 
-        val rightPanel = JScrollPane(rightPanelContent).apply {
+        val compactHeader = JPanel(BorderLayout(Design.Spacing.SM, 0)).apply {
+            background = Design.Colors.surface
+            alignmentX = java.awt.Component.LEFT_ALIGNMENT
+            border = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(Design.Colors.outlineVariant, 1),
+                BorderFactory.createEmptyBorder(Design.Spacing.SM, Design.Spacing.MD, Design.Spacing.SM, Design.Spacing.MD)
+            )
+
+            val titleLine = JPanel(FlowLayout(FlowLayout.LEFT, Design.Spacing.SM, 0)).apply {
+                isOpaque = false
+                add(JLabel("Burp MCP Server").apply {
+                    font = Design.Typography.titleMedium
+                    foreground = Design.Colors.onSurface
+                })
+                add(JLabel("v${KtorServerManager.resolveServerVersion()}").apply {
+                    font = Design.Typography.labelMedium
+                    foreground = Design.Colors.onSurfaceVariant
+                })
+            }
+
+            val rightMeta = JPanel(FlowLayout(FlowLayout.RIGHT, Design.Spacing.SM, 0)).apply {
+                isOpaque = false
+                add(statusBadgeLabel)
+                add(JLabel("|").apply { foreground = Design.Colors.outline })
+                add(Anchor(text = "MCP Docs", url = "https://modelcontextprotocol.io/introduction"))
+            }
+
+            add(titleLine, BorderLayout.WEST)
+            add(rightMeta, BorderLayout.EAST)
+        }.apply {
+            maximumSize = java.awt.Dimension(Int.MAX_VALUE, preferredSize.height)
+        }
+
+        leftConfigContent.add(compactHeader)
+        leftConfigContent.add(createVerticalStrut(Design.Spacing.MD))
+
+        leftConfigContent.add(serverConfigurationPanel)
+        leftConfigContent.add(createVerticalStrut(Design.Spacing.MD))
+
+        leftConfigContent.add(advancedOptionsPanel)
+        leftConfigContent.add(createVerticalStrut(Design.Spacing.MD))
+
+        leftConfigContent.add(installationPanel)
+        leftConfigContent.add(createVerticalGlue())
+
+        val leftScroll = JScrollPane(leftConfigContent).apply {
             border = null
             background = Design.Colors.surface
             viewport.background = Design.Colors.surface
@@ -203,16 +250,7 @@ class ConfigUi(private val config: McpConfig) {
             verticalScrollBar.unitIncrement = 16
         }
 
-        rightPanelContent.add(serverConfigurationPanel)
-        rightPanelContent.add(createVerticalStrut(Design.Spacing.LG))
-
-        rightPanelContent.add(advancedOptionsPanel)
-        rightPanelContent.add(createVerticalStrut(Design.Spacing.LG))
-
-        rightPanelContent.add(installationPanel)
-        rightPanelContent.add(createVerticalGlue())
-
-        val columnsPanel = ResponsiveColumnsPanel(leftPanel, rightPanel)
+        val columnsPanel = ResponsiveColumnsPanel(leftScroll, toolsetPanel)
         panel.add(columnsPanel, BorderLayout.CENTER)
     }
 }

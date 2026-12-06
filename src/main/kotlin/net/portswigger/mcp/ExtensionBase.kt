@@ -14,7 +14,10 @@ class ExtensionBase : BurpExtension {
         val config = McpConfig(api.persistence().extensionData(), api.logging())
         val serverManager = KtorServerManager(api)
 
-        val configUi = ConfigUi(config = config)
+        val configUi = ConfigUi(
+            config = config,
+            edition = api.burpSuite().version().edition()
+        )
 
         configUi.onEnabledToggled { enabled ->
             configUi.getConfig()

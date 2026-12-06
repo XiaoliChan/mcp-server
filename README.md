@@ -9,7 +9,8 @@
 - **强制 API Token 认证**：首次启动自动生成 32 字节强随机 Token，支持 `Authorization: Bearer <token>`、`X-API-Key: <token>` 及 `?token=<token>`（修改 Token 即时生效，无需重启服务）。
 - **局域网 IP 自动识别与一键复制**：监听 `0.0.0.0` 时在 `MCP` 标签页自动识别本机局域网 IPv4，支持一键复制通用 MCP JSON 与 Codex TOML 配置。
 - **默认免弹窗审批**：面向授权测试环境，默认关闭每次发包/读历史弹窗，并自动对导出配置中的敏感凭据做脱敏处理。
-- **高效率低 Token 工具集**：支持 Proxy 历史倒序摘要、按 ID 精查长响应、基于历史 ID 的差分重放、自动重算 `Content-Length`、大/二进制响应防爆截断、历史高亮标注、Site Map 与 Scope 管理。
+- **左配置 + 右实时 MCP Toolset 面板**：`MCP` 标签页采用黄金分屏布局，左侧紧凑展示服务配置与一键复制直连配置，右侧实时列出全部 MCP 工具（支持按分类/关键词筛选、状态联动与一键复制工具名）。
+- **纯 Montoya 官方 API 深度扩展**：内置 44 个 MCP 工具（Pro 版），涵盖 Proxy 倒序摘要、按 ID 精查、差分重放、批量发包与响应差异分析、Cookie Jar 管理、Organizer/Comparer/Decoder 联动、自定义 AuditIssue 写入、主动/被动扫描与报告导出。
 
 ## 构建与安装
 
@@ -77,22 +78,26 @@ http_headers = { Authorization = "Bearer <YOUR_API_TOKEN>" }
 | | `get_site_map` | 查询 Burp Site Map（默认 `summaryOnly=true`，支持 `urlPrefix` / `regex` / `inScopeOnly`） |
 | | `get_proxy_websocket_history` / `_regex` | 分页或正则检索 Proxy WebSocket 历史 |
 | | `get_organizer_items` / `_regex` | 分页或正则检索 Organizer 条目 |
-| **发包与差分重放** | `replay_proxy_history_item` | 基于历史 `id` 差分修改 method/path/headers/body/子串后直接重放，省去整包重抄 |
-| | `send_http1_request` | 发送 HTTP/1.1 请求，默认自动规范换行并重算 `Content-Length`，响应支持截断与二进制保护 |
+| **发包与差分重放** | `replay_proxy_history_item` | 基于历史 `id` 差分修改 method/path/headers/body/子串后直接重放，可选 `sendToRepeater=true` 顺手新建 Repeater Tab |
+| | `send_http1_request` | 发送 HTTP/1.1 请求，自动规范换行与 `Content-Length`，响应截断与二进制保护，可选 `sendToRepeater=true` |
+| | `send_http1_requests_batch` | 批量发送最多 50 条 HTTP/1.1 请求（显式列表或模板 + Payload 列表），自动结合 `ResponseVariationsAnalyzer` 输出差异摘要 |
 | | `send_http2_request` | 发送 HTTP/2 请求，响应支持截断与二进制保护 |
-| **标注与工作流** | `annotate_proxy_history` | 按 `id` 为 Proxy 历史条目写入备注与颜色高亮（`RED` / `ORANGE` / `YELLOW` 等） |
+| **工作台与会话联动** | `annotate_proxy_history` | 按 `id` 为 Proxy 历史条目写入备注与颜色高亮（`RED` / `ORANGE` / `YELLOW` 等） |
 | | `manage_scope` | 查询、加入或排除 Burp Target Scope（`check` / `include` / `exclude`） |
+| | `get_cookie_jar` / `set_cookie_jar_cookie` | 查看（支持按域名过滤）或写入 Burp 全局 Cookie Jar |
 | | `create_repeater_tab` / `_http2` | 创建 HTTP/1.1 或 HTTP/2 Repeater 标签页 |
-| | `send_to_intruder` | 发送请求到 Intruder |
+| | `send_to_intruder` / `send_to_organizer` / `send_to_comparer` / `send_to_decoder` | 将原始数据或 Proxy 历史条目直接送往 Intruder、Organizer、Comparer、Decoder |
 | | `get_active_editor_contents` / `set_active_editor_contents` | 读写当前聚焦的 Burp 消息编辑器 |
-| **Professional 专属** | `get_scanner_issues` | 分页获取扫描器发现的问题（内置长度截断保护） |
+| **Professional 专属** | `get_scanner_issues` / `add_audit_issue` | 分页获取扫描器问题，或将验证确认的自定义漏洞（可挂历史证据）写入 SiteMap / Issues 面板 |
+| | `start_scanner_audit` / `start_scanner_crawl` / `export_scanner_report` | 启动指定目标的主动/被动扫描、爬虫任务，或导出 HTML/XML 报告 |
 | | `generate_collaborator_payload` / `get_collaborator_interactions` | 生成 Collaborator OOB 载荷并轮询 DNS/HTTP/SMTP 交互 |
-| **配置与工具** | `output_project_options` / `output_user_options` | 导出项目/用户配置 JSON（自动脱敏密码与密钥字段） |
+| **配置与工具** | `get_project_info` | 查看当前 Burp 版本、Edition、项目名/ID、拦截状态与工具数 |
+| | `output_project_options` / `output_user_options` | 导出项目/用户配置 JSON（自动脱敏密码与密钥字段） |
 | | `set_project_options` / `set_user_options` | 合并修改配置（需在 `MCP` 标签页手动勾选允许编辑配置） |
 | | `set_proxy_intercept_state` / `set_task_execution_engine_state` | 开关 Proxy 拦截或暂停/恢复任务引擎 |
 | | `url_encode` / `url_decode` / `base64_encode` / `base64_decode` / `generate_random_string` | 编解码与随机字符串工具 |
 
 ## 二次开发与发版
 
-- 工具定义位于 `src/main/kotlin/net/portswigger/mcp/tools/Tools.kt`，新增 `@Serializable data class` 并调用 `mcpTool<T>` 即可自动推导工具名与 JSON Schema（带默认值的字段自动标记为可选）。
-- 推送 `v*` 标签（如 `git tag v1.4.3 && git push origin v1.4.3`）或在 GitHub Actions 页面手动运行 `Release` 工作流，即可自动执行全量测试、打包并发布 GitHub Release。
+- 工具定义位于 `src/main/kotlin/net/portswigger/mcp/tools/Tools.kt`，新增 `@Serializable data class` 并调用 `mcpTool<T>` 即可自动推导工具名与 JSON Schema（带默认值的字段自动标记为可选），同时同步在 `ToolCatalog.kt` 中登记元数据供 UI Toolset 展示（单元测试强制校验二者一致）。
+- 推送 `v*` 标签（如 `git tag v1.5.0 && git push origin v1.5.0`）或在 GitHub Actions 页面手动运行 `Release` 工作流，即可自动执行全量测试、打包并发布 GitHub Release。

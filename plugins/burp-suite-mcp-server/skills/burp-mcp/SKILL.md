@@ -79,10 +79,12 @@ everything.
 
 | Tool | Use |
 |---|---|
-| `replay_proxy_history_item` | First choice for re-testing an existing request by `id` with targeted diffs (`newMethod`, `newPath`, `setHeaders`, `removeHeaders`, `newBody`, `replaceInRequest`). |
-| `send_http1_request` | `content` is the raw request: request line, headers, blank line, body. Automatically recalculates `Content-Length` unless `autoUpdateContentLength=false`. |
+| `replay_proxy_history_item` | First choice for re-testing an existing request by `id` with targeted diffs (`newMethod`, `newPath`, `setHeaders`, `removeHeaders`, `newBody`, `replaceInRequest`); set `sendToRepeater=true` to also save a Repeater tab. |
+| `send_http1_request` | `content` is the raw request: request line, headers, blank line, body. Automatically recalculates `Content-Length` unless `autoUpdateContentLength=false`; supports `sendToRepeater=true`. |
+| `send_http1_requests_batch` | Sends up to 50 HTTP/1.1 requests (explicit `requests` list or `templateRequest` + `placeholder` + `payloads`) and reports response variation attributes. |
 | `send_http2_request` | `pseudoHeaders` (`method`, `path`, `authority`, `scheme`; leading `:` optional), `headers` map, `requestBody`. Never put headers in the body. |
 | `manage_scope` | Check, include, or exclude a URL prefix in Burp Target Scope (`action`: `check` / `include` / `exclude`). |
+| `get_cookie_jar` / `set_cookie_jar_cookie` | Read (with optional `domainFilter`) or write cookies in Burp's global Cookie Jar. |
 
 Both also take `targetHostname`, `targetPort` and `usesHttps`; these decide where the request goes, not the
 `Host` header. Line endings in `content` are normalised to CRLF, and `\r\n` written as a literal escape is
@@ -97,6 +99,12 @@ The result is the raw response, or `<no response>` if nothing came back.
 | `create_repeater_tab_http2` | Default for modern targets. Same fields as `send_http2_request` plus optional `tabName`. |
 | `create_repeater_tab` | HTTP/1.1 Repeater tab from raw `content`. |
 | `send_to_intruder` | Raw HTTP/1.1 request into Intruder for the user to set positions. |
+| `send_to_organizer` | Archive a Proxy history item (`proxyHistoryId`) or raw request into Organizer. |
+| `send_to_comparer` | Send raw strings or Proxy history requests/responses (`proxyHistoryIds`) to Comparer. |
+| `send_to_decoder` | Send text data directly to Decoder. |
+| `add_audit_issue` | (Pro) Create a custom AuditIssue in Burp SiteMap/Dashboard with optional Proxy history evidence. |
+| `start_scanner_audit` / `start_scanner_crawl` / `export_scanner_report` | (Pro) Start active/passive audits, crawls, or export HTML/XML reports. |
+| `get_project_info` | Inspect Burp version, edition, project name/ID, intercept state, and active tool count. |
 | `get_active_editor_contents` / `set_active_editor_contents` | Read or replace the text in whichever Burp message editor the user has focused. Returns `<No active editor>` if focus is elsewhere. |
 
 These do not send anything and need no approval. Use them when the user wants to carry on by hand, and give

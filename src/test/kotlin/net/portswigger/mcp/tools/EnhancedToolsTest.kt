@@ -2,8 +2,10 @@ package net.portswigger.mcp.tools
 
 import burp.api.montoya.MontoyaApi
 import burp.api.montoya.core.Annotations
+import burp.api.montoya.core.BurpSuiteEdition
 import burp.api.montoya.core.ByteArray
 import burp.api.montoya.core.HighlightColor
+import burp.api.montoya.http.message.Cookie
 import burp.api.montoya.http.message.HttpRequestResponse
 import burp.api.montoya.http.message.MimeType
 import burp.api.montoya.http.message.requests.HttpRequest
@@ -14,6 +16,10 @@ import burp.api.montoya.proxy.ProxyHttpRequestResponse
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import io.modelcontextprotocol.kotlin.sdk.server.Server
+import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
+import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -26,6 +32,7 @@ import net.portswigger.mcp.schema.asInputSchema
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.net.ServerSocket
+import java.util.Optional
 import java.util.concurrent.atomic.AtomicBoolean
 
 class EnhancedToolsTest {
@@ -127,10 +134,23 @@ class EnhancedToolsTest {
         val item1 = mockProxyItem(1, "GET", "https://out-of-scope.test/a", 200, "body1", ann1)
         val item2 = mockProxyItem(2, "POST", "https://target.test/api/login", 200, "X".repeat(8000), ann2)
 
+        every { api.burpSuite().version().edition() } returns BurpSuiteEdition.PROFESSIONAL
+        every { api.burpSuite().version().toString() } returns "2025.10"
+        every { api.project().name() } returns "Demo Project"
+        every { api.project().id() } returns "proj-123"
+        every { api.proxy().isInterceptEnabled() } returns false
         every { api.proxy().history() } returns listOf(item1, item2)
         every { api.scope().isInScope("https://target.test/api/login") } returns true
         every { api.scope().isInScope("https://target.test/api/users") } returns true
         every { api.scope().isInScope("https://out-of-scope.test/a") } returns false
+
+        val cookie = mockk<Cookie>(relaxed = true)
+        every { cookie.name() } returns "JSESSIONID"
+        every { cookie.value() } returns "abc123"
+        every { cookie.domain() } returns "target.test"
+        every { cookie.path() } returns "/"
+        every { cookie.expiration() } returns Optional.empty()
+        every { api.http().cookieJar().cookies() } returns listOf(cookie)
 
         val smReq = mockk<HttpRequest>(relaxed = true)
         every { smReq.method() } returns "GET"
@@ -232,10 +252,59 @@ class EnhancedToolsTest {
             )?.content?.first() as TextContent).text
             assertTrue(scopeExc.contains("Excluded"))
             verify { api.scope().excludeFromScope("https://noise.test/") }
+
+            // 7. ToolCatalog matches all registered MCP tools 1:1 in Professional edition
+            val catalogProNames = ToolCatalog.toolsForEdition(BurpSuiteEdition.PROFESSIONAL).map { it.name }.toSet()
+            assertEquals(catalogProNames, toolsByName.keys, "ToolCatalog must stay 100% synced with registered Pro tools")
+
+            // 8. Project info & Cookie Jar tools
+            val projectInfo = (client.callTool("get_project_info", emptyMap())?.content?.first() as TextContent).text
+            assertTrue(projectInfo.contains("Demo Project"))
+            assertTrue(projectInfo.contains("PROFESSIONAL"))
+
+            val cookiesRes = (client.callTool("get_cookie_jar", mapOf("domainFilter" to "target.test"))?.content?.first() as TextContent).text
+            assertTrue(cookiesRes.contains("JSESSIONID"))
+
+            val setCookieRes = (client.callTool(
+                "set_cookie_jar_cookie",
+                mapOf("name" to "role", "value" to "admin", "domain" to "target.test", "path" to "/api")
+            )?.content?.first() as TextContent).text
+            assertTrue(setCookieRes.contains("Set cookie 'role'"))
+            verify { api.http().cookieJar().setCookie("role", "admin", "/api", "target.test", null) }
         } finally {
             client.close()
             manager.shutdown()
         }
+    }
+
+    @Test
+    fun `ToolCatalog stays synced with registered Community edition tools and new schemas`() {
+        val storage = mockk<PersistedObject>(relaxed = true)
+        val logging = mockk<Logging>(relaxed = true)
+        every { storage.getBoolean(any()) } returns false
+        every { storage.getString("_apiToken") } returns "test-token"
+        val config = McpConfig(storage, logging)
+
+        val api = mockk<MontoyaApi>(relaxed = true)
+        every { api.burpSuite().version().edition() } returns BurpSuiteEdition.COMMUNITY_EDITION
+
+        val server = Server(
+            serverInfo = Implementation("test", "1.5.0"),
+            options = ServerOptions(capabilities = ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = false)))
+        )
+        server.registerTools(api, config)
+
+        val expectedCommunityNames = ToolCatalog.toolsForEdition(BurpSuiteEdition.COMMUNITY_EDITION).map { it.name }.toSet()
+        assertEquals(expectedCommunityNames, server.tools.keys, "ToolCatalog must stay 100% synced with Community tools")
+        assertEquals(ToolCatalog.allTools.size, ToolCatalog.allTools.map { it.name }.toSet().size, "Duplicate tool names in ToolCatalog")
+
+        val batchSchema = SendHttp1RequestsBatch::class.asInputSchema()
+        assertTrue("targetHostname" in (batchSchema.required ?: emptyList()))
+        assertFalse("payloads" in (batchSchema.required ?: emptyList()))
+        assertFalse("requests" in (batchSchema.required ?: emptyList()))
+
+        val issueSchema = AddAuditIssue::class.asInputSchema()
+        assertEquals(setOf("name", "detail", "baseUrl"), (issueSchema.required ?: emptyList()).toSet())
     }
 
     private fun mockByteArray(len: Int): ByteArray {

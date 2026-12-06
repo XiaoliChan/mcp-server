@@ -4,37 +4,47 @@ import net.portswigger.mcp.config.Design
 import java.awt.BorderLayout
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
+import java.awt.Insets
 import javax.swing.BorderFactory
 import javax.swing.BoxLayout
+import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JScrollPane
 
-class ResponsiveColumnsPanel(private val leftPanel: JPanel, private val rightPanel: JScrollPane) : JPanel() {
-    private val minWidthForTwoColumns = 900
-    private val minWidthForLargePadding = 700
-    private var lastLayout = Layout.SINGLE_COLUMN
-    private var lastPaddingSize = PaddingSize.SMALL
+/**
+ * 响应式两栏容器：宽屏时左侧显示配置区、右侧显示 MCP Toolset；窄屏时自动切换为上下单栏。
+ */
+class ResponsiveColumnsPanel(
+    private val leftComponent: JComponent,
+    private val rightComponent: JComponent
+) : JPanel() {
+    private val minWidthForTwoColumns = 1020
+    private val minWidthForLargePadding = 800
+    private var lastLayout = Layout.TWO_COLUMNS
+    private var lastPaddingSize = PaddingSize.LARGE
     private var isInitialized = false
 
     enum class Layout { SINGLE_COLUMN, TWO_COLUMNS }
     enum class PaddingSize { SMALL, LARGE }
 
     init {
+        background = Design.Colors.surface
         isInitialized = true
         updateLayout()
     }
 
     override fun updateUI() {
         super.updateUI()
+        background = Design.Colors.surface
         if (isInitialized) {
-            updateLayout() // Reapply layout with updated theme colors
+            updateLayout()
         }
     }
 
     override fun doLayout() {
         super.doLayout()
-        val currentLayout = if (width >= minWidthForTwoColumns) Layout.TWO_COLUMNS else Layout.SINGLE_COLUMN
-        val currentPaddingSize = if (width >= minWidthForLargePadding) PaddingSize.LARGE else PaddingSize.SMALL
+        val currentLayout = if (width >= minWidthForTwoColumns || width == 0) Layout.TWO_COLUMNS else Layout.SINGLE_COLUMN
+        val currentPaddingSize = if (width >= minWidthForLargePadding || width == 0) PaddingSize.LARGE else PaddingSize.SMALL
 
         if (currentLayout != lastLayout || currentPaddingSize != lastPaddingSize) {
             lastLayout = currentLayout
@@ -47,55 +57,54 @@ class ResponsiveColumnsPanel(private val leftPanel: JPanel, private val rightPan
         removeAll()
 
         val padding = when (lastPaddingSize) {
-            PaddingSize.LARGE -> Design.Spacing.LG
+            PaddingSize.LARGE -> Design.Spacing.MD
             PaddingSize.SMALL -> Design.Spacing.SM
         }
 
-        if (rightPanel.viewport.view is JPanel) {
-            val contentPanel = rightPanel.viewport.view as JPanel
-            contentPanel.border = BorderFactory.createEmptyBorder(padding, padding, padding, padding)
-        }
+        border = BorderFactory.createEmptyBorder(padding, padding, padding, padding)
 
         when (lastLayout) {
             Layout.TWO_COLUMNS -> {
                 layout = GridBagLayout()
-                val c = GridBagConstraints().apply {
-                    fill = GridBagConstraints.BOTH
+
+                val leftConstraints = GridBagConstraints().apply {
+                    gridx = 0
+                    gridy = 0
+                    weightx = 0.45
                     weighty = 1.0
+                    fill = GridBagConstraints.BOTH
+                    insets = Insets(0, 0, 0, padding / 2)
                 }
+                add(leftComponent, leftConstraints)
 
-                c.gridx = 0
-                c.gridy = 0
-                c.weightx = 0.35
-                add(leftPanel, c)
-
-                c.gridx = 1
-                c.weightx = 0.65
-                add(rightPanel, c)
+                val rightConstraints = GridBagConstraints().apply {
+                    gridx = 1
+                    gridy = 0
+                    weightx = 0.55
+                    weighty = 1.0
+                    fill = GridBagConstraints.BOTH
+                    insets = Insets(0, padding / 2, 0, 0)
+                }
+                add(rightComponent, rightConstraints)
             }
 
             Layout.SINGLE_COLUMN -> {
                 layout = BorderLayout()
-                val singleColumnPanel = JPanel().apply {
+                val singleColumnContent = JPanel().apply {
                     layout = BoxLayout(this, BoxLayout.Y_AXIS)
                     background = Design.Colors.surface
                 }
+                singleColumnContent.add(leftComponent)
+                singleColumnContent.add(javax.swing.Box.createVerticalStrut(Design.Spacing.MD))
+                singleColumnContent.add(rightComponent)
 
-                val headerWrapper = JPanel(BorderLayout()).apply {
-                    isOpaque = false
-                    border = BorderFactory.createEmptyBorder(padding, padding, Design.Spacing.MD, padding)
-                    add(leftPanel, BorderLayout.CENTER)
+                val outerScroll = JScrollPane(singleColumnContent).apply {
+                    border = null
+                    background = Design.Colors.surface
+                    viewport.background = Design.Colors.surface
+                    verticalScrollBar.unitIncrement = 16
                 }
-
-                singleColumnPanel.add(headerWrapper)
-
-                val scrollWrapper = JPanel(BorderLayout()).apply {
-                    isOpaque = false
-                    add(rightPanel, BorderLayout.CENTER)
-                }
-                singleColumnPanel.add(scrollWrapper)
-
-                add(singleColumnPanel, BorderLayout.CENTER)
+                add(outerScroll, BorderLayout.CENTER)
             }
         }
 

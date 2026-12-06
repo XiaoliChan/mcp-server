@@ -17,7 +17,8 @@ import javax.swing.event.DocumentListener
 class ServerConfigurationPanel(
     private val config: McpConfig,
     private val enabledToggle: ToggleSwitch,
-    private val validationErrorLabel: WarningLabel
+    private val validationErrorLabel: WarningLabel,
+    private val onConfigEditingChanged: (Boolean) -> Unit = {}
 ) : JPanel() {
 
     private lateinit var apiTokenField: JTextField
@@ -55,7 +56,10 @@ class ServerConfigurationPanel(
             "Enable tools that can edit your config",
             "WARNING: Allows MCP client to modify Burp config (can execute code)",
             config.configEditingTooling
-        ) { config.configEditingTooling = it }
+        ) { enabled ->
+            config.configEditingTooling = enabled
+            onConfigEditingChanged(enabled)
+        }
         add(configEditingToolingCheckBox)
         add(createVerticalStrut(Design.Spacing.MD))
 
@@ -85,10 +89,10 @@ class ServerConfigurationPanel(
     }
 
     private fun createApiTokenPanel(): JPanel {
-        apiTokenField = JTextField(config.apiToken, 28).apply {
+        apiTokenField = JTextField(config.apiToken, 22).apply {
             font = Design.Typography.bodyMedium
-            preferredSize = Dimension(300, 32)
-            maximumSize = Dimension(380, 32)
+            preferredSize = Dimension(235, 32)
+            maximumSize = Dimension(320, 32)
             document.addDocumentListener(object : DocumentListener {
                 override fun insertUpdate(e: DocumentEvent?) = syncToken()
                 override fun removeUpdate(e: DocumentEvent?) = syncToken()
