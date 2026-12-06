@@ -79,8 +79,10 @@ everything.
 
 | Tool | Use |
 |---|---|
-| `send_http1_request` | `content` is the raw request: request line, headers, blank line, body. |
+| `replay_proxy_history_item` | First choice for re-testing an existing request by `id` with targeted diffs (`newMethod`, `newPath`, `setHeaders`, `removeHeaders`, `newBody`, `replaceInRequest`). |
+| `send_http1_request` | `content` is the raw request: request line, headers, blank line, body. Automatically recalculates `Content-Length` unless `autoUpdateContentLength=false`. |
 | `send_http2_request` | `pseudoHeaders` (`method`, `path`, `authority`, `scheme`; leading `:` optional), `headers` map, `requestBody`. Never put headers in the body. |
+| `manage_scope` | Check, include, or exclude a URL prefix in Burp Target Scope (`action`: `check` / `include` / `exclude`). |
 
 Both also take `targetHostname`, `targetPort` and `usesHttps`; these decide where the request goes, not the
 `Host` header. Line endings in `content` are normalised to CRLF, and `\r\n` written as a literal escape is

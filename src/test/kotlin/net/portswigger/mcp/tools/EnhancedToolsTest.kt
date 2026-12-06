@@ -59,6 +59,56 @@ class EnhancedToolsTest {
 
         val summarySchema = ListProxyHttpHistorySummary::class.asInputSchema()
         assertTrue((summarySchema.required ?: emptyList()).isEmpty())
+
+        val replaySchema = ReplayProxyHistoryItem::class.asInputSchema()
+        assertEquals(listOf("id"), replaySchema.required)
+    }
+
+    @Test
+    fun `formatHttpResponse truncates large text and omits binary media bodies`() {
+        val largeResp = mockk<HttpRequestResponse>(relaxed = true)
+        every { largeResp.response() } returns null
+        every { largeResp.toString() } returns "A".repeat(5000)
+        val truncated = formatHttpResponse(largeResp, maxResponseLength = 1500)
+        assertTrue(truncated.startsWith("A".repeat(1500)))
+        assertTrue(truncated.contains("response truncated: showing 1500 of 5000 chars"))
+
+        val binaryHttpResp = mockk<HttpResponse>(relaxed = true)
+        every { binaryHttpResp.mimeType() } returns MimeType.IMAGE_PNG
+        every { binaryHttpResp.toString() } returns "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n<raw-bytes>"
+        every { binaryHttpResp.body() } returns mockByteArray(123456)
+        val binaryWrapper = mockk<HttpRequestResponse>(relaxed = true)
+        every { binaryWrapper.response() } returns binaryHttpResp
+        val formattedBinary = formatHttpResponse(binaryWrapper)
+        assertTrue(formattedBinary.contains("Content-Type: image/png"))
+        assertTrue(formattedBinary.contains("<binary response body omitted: 123456 bytes, mimeType=IMAGE_PNG>"))
+        assertFalse(formattedBinary.contains("<raw-bytes>"))
+    }
+
+    @Test
+    fun `mutateRawHttpRequest applies method, path, headers, body, and string replacements`() {
+        val raw = "GET /api/user?id=1001 HTTP/1.1\r\nHost: target.test\r\nCookie: sid=old\r\nIf-None-Match: abc\r\n\r\n"
+        val mutated = mutateRawHttpRequest(
+            rawRequest = raw,
+            newMethod = "POST",
+            newPath = "/api/user?id=1002",
+            setHeaders = mapOf("Cookie" to "sid=new", "X-Test" to "1"),
+            removeHeaders = listOf("if-none-match"),
+            newBody = "{\"role\":\"admin\"}"
+        )
+        assertTrue(mutated.startsWith("POST /api/user?id=1002 HTTP/1.1\r\n"))
+        assertTrue(mutated.contains("Cookie: sid=new\r\n"))
+        assertTrue(mutated.contains("X-Test: 1\r\n"))
+        assertFalse(mutated.contains("If-None-Match"))
+        assertTrue(mutated.contains("Content-Length: 16\r\n"))
+        assertTrue(mutated.endsWith("\r\n\r\n{\"role\":\"admin\"}"))
+
+        val replaced = mutateRawHttpRequest(
+            rawRequest = "POST /pay HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\n\r\namount=1000",
+            replaceInRequest = mapOf("amount=1000" to "amount=1")
+        )
+        assertTrue(replaced.contains("Content-Length: 8\r\n"))
+        assertTrue(replaced.endsWith("\r\n\r\namount=1"))
     }
 
     @Test
@@ -161,6 +211,27 @@ class EnhancedToolsTest {
             val siteMapRes = (client.callTool("get_site_map", mapOf("inScopeOnly" to true))?.content?.first() as TextContent).text
             assertTrue(siteMapRes.contains("Total matching Site Map items: 1"))
             assertTrue(siteMapRes.contains("target.test/api/users"))
+
+            // 6. Manage Scope
+            val scopeCheck = (client.callTool(
+                "manage_scope",
+                mapOf("action" to "check", "url" to "https://target.test/api/login")
+            )?.content?.first() as TextContent).text
+            assertTrue(scopeCheck.contains("IN target scope"))
+
+            val scopeInc = (client.callTool(
+                "manage_scope",
+                mapOf("action" to "include", "url" to "https://new.test/")
+            )?.content?.first() as TextContent).text
+            assertTrue(scopeInc.contains("Included"))
+            verify { api.scope().includeInScope("https://new.test/") }
+
+            val scopeExc = (client.callTool(
+                "manage_scope",
+                mapOf("action" to "exclude", "url" to "https://noise.test/")
+            )?.content?.first() as TextContent).text
+            assertTrue(scopeExc.contains("Excluded"))
+            verify { api.scope().excludeFromScope("https://noise.test/") }
         } finally {
             client.close()
             manager.shutdown()

@@ -9,7 +9,10 @@ import burp.api.montoya.core.HighlightColor
 import burp.api.montoya.http.HttpMode
 import burp.api.montoya.http.HttpService
 import burp.api.montoya.http.message.HttpHeader
+import burp.api.montoya.http.message.HttpRequestResponse as MontoyaHttpRequestResponse
+import burp.api.montoya.http.message.MimeType
 import burp.api.montoya.http.message.requests.HttpRequest
+import burp.api.montoya.proxy.ProxyHttpRequestResponse
 import burp.api.montoya.sitemap.SiteMapFilter
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import kotlinx.coroutines.Dispatchers
@@ -163,11 +166,126 @@ internal fun updateContentLengthIfNeeded(normalizedContent: String): String {
     return "$rebuiltPrelude\r\n\r\n$body"
 }
 
+private val BINARY_MIME_TYPES = setOf(
+    MimeType.IMAGE_UNKNOWN,
+    MimeType.IMAGE_JPEG,
+    MimeType.IMAGE_GIF,
+    MimeType.IMAGE_PNG,
+    MimeType.IMAGE_BMP,
+    MimeType.IMAGE_TIFF,
+    MimeType.SOUND,
+    MimeType.VIDEO,
+    MimeType.APPLICATION_FLASH,
+    MimeType.FONT_WOFF,
+    MimeType.FONT_WOFF2,
+    MimeType.LEGACY_SER_AMF
+)
+
+internal fun formatHttpResponse(
+    response: MontoyaHttpRequestResponse?,
+    maxResponseLength: Int = 20_000
+): String {
+    if (response == null) return "<no response>"
+
+    val safeMax = maxResponseLength.coerceIn(1_000, 200_000)
+    val httpResponse = runCatching { response.response() }.getOrNull()
+    if (httpResponse != null) {
+        val mime = runCatching { httpResponse.mimeType() }.getOrNull()
+        if (mime != null && mime in BINARY_MIME_TYPES) {
+            val rawResponse = httpResponse.toString()
+            val headerEnd = rawResponse.indexOf("\r\n\r\n")
+            val headerSection = if (headerEnd >= 0) rawResponse.substring(0, headerEnd) else rawResponse.take(2_000)
+            val bodyLen = runCatching { httpResponse.body()?.length() }.getOrNull() ?: 0
+            return "$headerSection\r\n\r\n<binary response body omitted: $bodyLen bytes, mimeType=${mime.name}>"
+        }
+    }
+
+    val text = response.toString()
+    if (text.length <= safeMax) return text
+    return text.take(safeMax) +
+        "\n... (response truncated: showing $safeMax of ${text.length} chars; pass a higher maxResponseLength up to 200000 to view more)"
+}
+
+internal fun mutateRawHttpRequest(
+    rawRequest: String,
+    newMethod: String? = null,
+    newPath: String? = null,
+    setHeaders: Map<String, String>? = null,
+    removeHeaders: List<String>? = null,
+    newBody: String? = null,
+    replaceInRequest: Map<String, String>? = null,
+    autoUpdateContentLength: Boolean = true
+): String {
+    var working = normalizeHttpContent(rawRequest)
+    if (!replaceInRequest.isNullOrEmpty()) {
+        for ((target, replacement) in replaceInRequest) {
+            if (target.isNotEmpty()) {
+                working = working.replace(target, replacement)
+            }
+        }
+        working = normalizeHttpContent(working)
+    }
+
+    val sepIdx = working.indexOf("\r\n\r\n")
+    val prelude = if (sepIdx >= 0) working.substring(0, sepIdx) else working
+    var body = if (sepIdx >= 0) working.substring(sepIdx + 4) else ""
+
+    if (newBody != null) {
+        body = newBody
+    }
+
+    val lines = prelude.split("\r\n").toMutableList()
+    if (lines.isNotEmpty()) {
+        val reqParts = lines[0].split(" ")
+        if (reqParts.size >= 3) {
+            val method = newMethod?.trim()?.takeIf { it.isNotEmpty() } ?: reqParts[0]
+            val path = newPath?.trim()?.takeIf { it.isNotEmpty() } ?: reqParts[1]
+            val version = reqParts.drop(2).joinToString(" ")
+            lines[0] = "$method $path $version"
+        }
+    }
+
+    val headers = lines.drop(1).toMutableList()
+    val removeSet = removeHeaders?.map { it.trim().lowercase() }?.toSet().orEmpty()
+    if (removeSet.isNotEmpty()) {
+        headers.removeAll { line ->
+            val name = line.substringBefore(':').trim().lowercase()
+            name in removeSet
+        }
+    }
+
+    if (!setHeaders.isNullOrEmpty()) {
+        for ((key, value) in setHeaders) {
+            val trimmedKey = key.trim()
+            if (trimmedKey.isEmpty()) continue
+            val existingIdx = headers.indexOfFirst { it.substringBefore(':').trim().equals(trimmedKey, ignoreCase = true) }
+            if (existingIdx >= 0) {
+                headers[existingIdx] = "$trimmedKey: $value"
+            } else {
+                headers.add("$trimmedKey: $value")
+            }
+        }
+    }
+
+    val rebuilt = (listOf(lines.firstOrNull().orEmpty()) + headers).joinToString("\r\n") + "\r\n\r\n" + body
+    return if (autoUpdateContentLength) updateContentLengthIfNeeded(rebuilt) else rebuilt
+}
+
+private fun findProxyHistoryById(api: MontoyaApi, id: Int): ProxyHttpRequestResponse? {
+    val history = api.proxy().history()
+    if (id > 0 && id <= history.size) {
+        val fastHit = history[id - 1]
+        if (fastHit.id() == id) return fastHit
+    }
+    return history.firstOrNull { it.id() == id }
+}
+
 fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
 
     mcpTool<SendHttp1Request>(
         "Issues an HTTP/1.1 request and returns the response. " +
-        "Automatically recalculates Content-Length by default (set autoUpdateContentLength=false for smuggling tests)."
+        "Automatically recalculates Content-Length by default (set autoUpdateContentLength=false for smuggling tests). " +
+        "Large or binary responses are safely truncated (default maxResponseLength=20000)."
     ) {
         val allowed = HttpRequestSecurity.checkHttpRequestPermission(targetHostname, targetPort, config, content, api)
         if (!allowed) {
@@ -184,10 +302,13 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         currentCoroutineContext().ensureActive()
         val response = api.http().sendRequest(request)
 
-        response?.toString() ?: "<no response>"
+        formatHttpResponse(response, maxResponseLength)
     }
 
-    mcpTool<SendHttp2Request>("Issues an HTTP/2 request and returns the response. Do NOT pass headers to the body parameter.") {
+    mcpTool<SendHttp2Request>(
+        "Issues an HTTP/2 request and returns the response. Do NOT pass headers to the body parameter. " +
+        "Large or binary responses are safely truncated (default maxResponseLength=20000)."
+    ) {
         val http2RequestDisplay = buildString {
             pseudoHeaders.forEach { (key, value) ->
                 val headerName = if (key.startsWith(":")) key else ":$key"
@@ -216,7 +337,45 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         currentCoroutineContext().ensureActive()
         val response = api.http().sendRequest(request, HttpMode.HTTP_2)
 
-        response?.toString() ?: "<no response>"
+        formatHttpResponse(response, maxResponseLength)
+    }
+
+    mcpTool<ReplayProxyHistoryItem>(
+        "Replays an existing Proxy HTTP history item by id with optional differential mutations " +
+        "(newMethod, newPath, setHeaders, removeHeaders, newBody, replaceInRequest). " +
+        "Ideal for IDOR, auth bypass, and parameter tampering without resending huge raw headers/cookies."
+    ) {
+        val item = findProxyHistoryById(api, id)
+            ?: return@mcpTool "Proxy HTTP history item with id=$id not found"
+
+        val service = item.httpService()
+            ?: return@mcpTool "Proxy HTTP history item #$id has no target HTTP service"
+        val rawRequest = item.request()?.toString()
+            ?: return@mcpTool "Proxy HTTP history item #$id has no request"
+
+        val mutatedContent = mutateRawHttpRequest(
+            rawRequest = rawRequest,
+            newMethod = newMethod,
+            newPath = newPath,
+            setHeaders = setHeaders,
+            removeHeaders = removeHeaders,
+            newBody = newBody,
+            replaceInRequest = replaceInRequest,
+            autoUpdateContentLength = autoUpdateContentLength
+        )
+
+        val allowed = HttpRequestSecurity.checkHttpRequestPermission(service.host(), service.port(), config, mutatedContent, api)
+        if (!allowed) {
+            api.logging().logToOutput("MCP replay HTTP request denied: ${service.host()}:${service.port()}")
+            return@mcpTool "Send HTTP request denied by Burp Suite"
+        }
+
+        api.logging().logToOutput("MCP replaying proxy history item #$id -> ${service.host()}:${service.port()}")
+        val request = HttpRequest.httpRequest(service, mutatedContent)
+        currentCoroutineContext().ensureActive()
+        val response = api.http().sendRequest(request)
+
+        formatHttpResponse(response, maxResponseLength)
     }
 
     mcpUnitTool<CreateRepeaterTab>("Creates an HTTP/1.1 Repeater tab with the specified raw HTTP request and optional tab name. Make sure to use carriage returns appropriately. Prefer create_repeater_tab_http2 for modern web targets that speak HTTP/2.") {
@@ -440,7 +599,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
             return@mcpTool "HTTP history access denied by Burp Suite"
         }
 
-        val item = api.proxy().history().firstOrNull { it.id() == id }
+        val item = findProxyHistoryById(api, id)
             ?: return@mcpTool "Proxy HTTP history item with id=$id not found"
 
         val safeMaxLength = maxLength.coerceIn(1_000, 200_000)
@@ -451,7 +610,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         "Adds or updates notes and/or highlight color on a Proxy HTTP history item by id. " +
         "Valid highlightColor values: NONE, RED, ORANGE, YELLOW, GREEN, CYAN, BLUE, PINK, MAGENTA, GRAY."
     ) {
-        val item = api.proxy().history().firstOrNull { it.id() == id }
+        val item = findProxyHistoryById(api, id)
             ?: return@mcpTool "Proxy HTTP history item with id=$id not found"
 
         val parsedColor = highlightColor?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
@@ -554,6 +713,30 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
             .map { encodeHistoryItem(it.toSerializableForm()) }
     }
 
+    mcpTool<ManageScope>(
+        "Checks or updates Burp Target Scope for a URL prefix. " +
+        "action must be one of: 'check' (returns whether URL is in scope), 'include', or 'exclude'."
+    ) {
+        when (action.trim().lowercase()) {
+            "check" -> {
+                val inScope = api.scope().isInScope(url)
+                "URL '$url' is ${if (inScope) "IN" else "OUT OF"} target scope"
+            }
+
+            "include" -> {
+                api.scope().includeInScope(url)
+                "Included '$url' in target scope"
+            }
+
+            "exclude" -> {
+                api.scope().excludeFromScope(url)
+                "Excluded '$url' from target scope"
+            }
+
+            else -> "Invalid action '$action'. Expected one of: check, include, exclude"
+        }
+    }
+
     mcpTool<SetTaskExecutionEngineState>("Sets the state of Burp's task execution engine (paused or unpaused)") {
         api.burpSuite().taskExecutionEngine().state = if (running) RUNNING else PAUSED
 
@@ -620,7 +803,8 @@ data class SendHttp1Request(
     override val targetHostname: String,
     override val targetPort: Int,
     override val usesHttps: Boolean,
-    val autoUpdateContentLength: Boolean = true
+    val autoUpdateContentLength: Boolean = true,
+    val maxResponseLength: Int = 20_000
 ) : HttpServiceParams
 
 @Serializable
@@ -630,8 +814,28 @@ data class SendHttp2Request(
     val requestBody: String,
     override val targetHostname: String,
     override val targetPort: Int,
-    override val usesHttps: Boolean
+    override val usesHttps: Boolean,
+    val maxResponseLength: Int = 20_000
 ) : HttpServiceParams
+
+@Serializable
+data class ReplayProxyHistoryItem(
+    val id: Int,
+    val newMethod: String? = null,
+    val newPath: String? = null,
+    val setHeaders: Map<String, String>? = null,
+    val removeHeaders: List<String>? = null,
+    val newBody: String? = null,
+    val replaceInRequest: Map<String, String>? = null,
+    val autoUpdateContentLength: Boolean = true,
+    val maxResponseLength: Int = 20_000
+)
+
+@Serializable
+data class ManageScope(
+    val action: String,
+    val url: String
+)
 
 @Serializable
 data class CreateRepeaterTab(
