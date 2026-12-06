@@ -120,7 +120,16 @@ inline fun Server.mcpTool(
     crossinline execute: suspend () -> List<ContentBlock>
 ) {
     val handler: suspend (ClientConnection, CallToolRequest) -> CallToolResult = { _, _ ->
-        CallToolResult(content = execute(), isError = false)
+        try {
+            CallToolResult(content = execute(), isError = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CallToolResult(
+                content = listOf(TextContent("Error: ${e.message}")),
+                isError = true
+            )
+        }
     }
     addTool(name = name, description = description, inputSchema = ToolSchema(), handler = handler)
 }
@@ -131,7 +140,16 @@ inline fun Server.mcpTool(
     crossinline execute: suspend () -> String
 ) {
     val handler: suspend (ClientConnection, CallToolRequest) -> CallToolResult = { _, _ ->
-        CallToolResult(content = listOf(TextContent(execute())), isError = false)
+        try {
+            CallToolResult(content = listOf(TextContent(execute())), isError = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CallToolResult(
+                content = listOf(TextContent("Error: ${e.message}")),
+                isError = true
+            )
+        }
     }
     addTool(name = name, description = description, inputSchema = ToolSchema(), handler = handler)
 }

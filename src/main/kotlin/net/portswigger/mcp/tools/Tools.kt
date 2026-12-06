@@ -5,18 +5,26 @@ import burp.api.montoya.burpsuite.TaskExecutionEngine.TaskExecutionEngineState.P
 import burp.api.montoya.burpsuite.TaskExecutionEngine.TaskExecutionEngineState.RUNNING
 import burp.api.montoya.collaborator.InteractionFilter
 import burp.api.montoya.core.BurpSuiteEdition
+import burp.api.montoya.core.HighlightColor
 import burp.api.montoya.http.HttpMode
 import burp.api.montoya.http.HttpService
 import burp.api.montoya.http.message.HttpHeader
 import burp.api.montoya.http.message.requests.HttpRequest
+import burp.api.montoya.sitemap.SiteMapFilter
 import io.modelcontextprotocol.kotlin.sdk.server.Server
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import net.portswigger.mcp.Swing
 import net.portswigger.mcp.config.McpConfig
 import net.portswigger.mcp.schema.encodeHistoryItem
+import net.portswigger.mcp.schema.toDetailForm
 import net.portswigger.mcp.schema.toSerializableForm
+import net.portswigger.mcp.schema.toSiteMapSummary
+import net.portswigger.mcp.schema.toSummaryForm
 import net.portswigger.mcp.security.DataAccessSecurity
 import net.portswigger.mcp.security.DataAccessType
 import net.portswigger.mcp.security.HttpRequestSecurity
@@ -109,9 +117,58 @@ private fun normalizePrelude(prelude: String): String = prelude
     .replace("\r", "")          // Actual CR → remove
     .replace("\n", "\r\n")      // All LF → proper CRLF
 
+/**
+ * Automatically updates or inserts the Content-Length header on a normalized HTTP/1.1 request
+ * when body bytes are present (or an existing Content-Length header is stale).
+ * Skips requests that use Transfer-Encoding (e.g. chunked).
+ */
+internal fun updateContentLengthIfNeeded(normalizedContent: String): String {
+    val separatorIndex = normalizedContent.indexOf("\r\n\r\n")
+    if (separatorIndex < 0) return normalizedContent
+
+    val prelude = normalizedContent.substring(0, separatorIndex)
+    val body = normalizedContent.substring(separatorIndex + 4)
+    val lines = prelude.split("\r\n")
+    if (lines.isEmpty()) return normalizedContent
+
+    val headers = lines.drop(1)
+    if (headers.any { it.startsWith("transfer-encoding:", ignoreCase = true) }) {
+        return normalizedContent
+    }
+
+    val bodyByteLength = body.toByteArray(Charsets.UTF_8).size
+    val hasContentLength = headers.any { it.startsWith("content-length:", ignoreCase = true) }
+
+    if (!hasContentLength && bodyByteLength == 0) {
+        return normalizedContent
+    }
+
+    val updatedHeaders = mutableListOf<String>()
+    var inserted = false
+    for (header in headers) {
+        if (header.startsWith("content-length:", ignoreCase = true)) {
+            if (!inserted) {
+                updatedHeaders.add("Content-Length: $bodyByteLength")
+                inserted = true
+            }
+        } else {
+            updatedHeaders.add(header)
+        }
+    }
+    if (!inserted) {
+        updatedHeaders.add("Content-Length: $bodyByteLength")
+    }
+
+    val rebuiltPrelude = (listOf(lines.first()) + updatedHeaders).joinToString("\r\n")
+    return "$rebuiltPrelude\r\n\r\n$body"
+}
+
 fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
 
-    mcpTool<SendHttp1Request>("Issues an HTTP/1.1 request and returns the response.") {
+    mcpTool<SendHttp1Request>(
+        "Issues an HTTP/1.1 request and returns the response. " +
+        "Automatically recalculates Content-Length by default (set autoUpdateContentLength=false for smuggling tests)."
+    ) {
         val allowed = HttpRequestSecurity.checkHttpRequestPermission(targetHostname, targetPort, config, content, api)
         if (!allowed) {
             api.logging().logToOutput("MCP HTTP request denied: $targetHostname:$targetPort")
@@ -120,7 +177,8 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
 
         api.logging().logToOutput("MCP HTTP/1.1 request: $targetHostname:$targetPort")
 
-        val fixedContent = normalizeHttpContent(content)
+        val normalized = normalizeHttpContent(content)
+        val fixedContent = if (autoUpdateContentLength) updateContentLengthIfNeeded(normalized) else normalized
 
         val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
         currentCoroutineContext().ensureActive()
@@ -226,7 +284,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
     val toolingDisabledMessage =
         "User has disabled configuration editing. They can enable it in the MCP tab in Burp by selecting 'Enable tools that can edit your config'"
 
-    mcpTool<SetProjectOptions>("Sets project-level configuration in JSON format. This will be merged with existing configuration. Make sure to export before doing this, so you know what the schema is. Make sure the JSON has a top level 'user_options' object!") {
+    mcpTool<SetProjectOptions>("Sets project-level configuration in JSON format. This will be merged with existing configuration. Make sure to export before doing this, so you know what the schema is. Make sure the JSON has a top level 'project_options' object!") {
         if (config.configEditingTooling) {
             api.logging().logToOutput("Setting project-level configuration: $json")
             api.burpSuite().importProjectOptionsFromJson(json)
@@ -238,7 +296,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
     }
 
 
-    mcpTool<SetUserOptions>("Sets user-level configuration in JSON format. This will be merged with existing configuration. Make sure to export before doing this, so you know what the schema is. Make sure the JSON has a top level 'project_options' object!") {
+    mcpTool<SetUserOptions>("Sets user-level configuration in JSON format. This will be merged with existing configuration. Make sure to export before doing this, so you know what the schema is. Make sure the JSON has a top level 'user_options' object!") {
         if (config.configEditingTooling) {
             api.logging().logToOutput("Setting user-level configuration: $json")
             api.burpSuite().importUserOptionsFromJson(json)
@@ -251,7 +309,7 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
 
     if (api.burpSuite().version().edition() == BurpSuiteEdition.PROFESSIONAL) {
         mcpPaginatedTool<GetScannerIssues>("Displays information about issues identified by the scanner") {
-            api.siteMap().issues().asSequence().map { Json.encodeToString(it.toSerializableForm()) }
+            api.siteMap().issues().asSequence().map { encodeHistoryItem(it.toSerializableForm(), maxLength = 10_000) }
         }
 
         val collaboratorClient by lazy { api.collaborator().createClient() }
@@ -296,24 +354,163 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
         }
     }
 
-    mcpPaginatedTool<GetProxyHttpHistory>("Displays items within the proxy HTTP history") {
+    mcpPaginatedTool<GetProxyHttpHistory>(
+        "Displays full request/response items within the proxy HTTP history. " +
+        "Prefer list_proxy_http_history_summary + get_proxy_http_history_by_id to save tokens. " +
+        "Set reverse=true for newest-first and inScopeOnly=true to filter to target scope."
+    ) {
         val allowed = checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history")
         if (!allowed) {
             return@mcpPaginatedTool sequenceOf("HTTP history access denied by Burp Suite")
         }
 
-        api.proxy().history().asSequence().map { encodeHistoryItem(it.toSerializableForm()) }
+        val items = api.proxy().history()
+        val ordered = if (reverse) items.asReversed() else items
+        ordered.asSequence()
+            .filter { !inScopeOnly || (it.request()?.url()?.let { url -> api.scope().isInScope(url) } == true) }
+            .map { encodeHistoryItem(it.toSerializableForm()) }
     }
 
-    mcpPaginatedTool<GetProxyHttpHistoryRegex>("Displays items matching a specified regex within the proxy HTTP history") {
+    mcpPaginatedTool<GetProxyHttpHistoryRegex>(
+        "Displays full request/response items matching a regex within the proxy HTTP history. " +
+        "Set reverse=true for newest-first and inScopeOnly=true to filter to target scope."
+    ) {
         val allowed = checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history")
         if (!allowed) {
             return@mcpPaginatedTool sequenceOf("HTTP history access denied by Burp Suite")
         }
 
         val compiledRegex = Pattern.compile(regex)
-        api.proxy().history { it.contains(compiledRegex) }.asSequence()
+        val items = api.proxy().history { it.contains(compiledRegex) }
+        val ordered = if (reverse) items.asReversed() else items
+        ordered.asSequence()
+            .filter { !inScopeOnly || (it.request()?.url()?.let { url -> api.scope().isInScope(url) } == true) }
             .map { encodeHistoryItem(it.toSerializableForm()) }
+    }
+
+    mcpTool<ListProxyHttpHistorySummary>(
+        "Lists compact summaries (id, method, url, statusCode, responseLength, mimeType, notes, highlightColor) " +
+        "of Proxy HTTP history items with total count. Defaults to newest-first (reverse=true). " +
+        "Use this first to find interesting item IDs with minimal token usage, then fetch details via get_proxy_http_history_by_id."
+    ) {
+        val allowed = checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history summary")
+        if (!allowed) {
+            return@mcpTool "HTTP history access denied by Burp Suite"
+        }
+
+        val safeCount = count.coerceIn(1, 200)
+        val safeOffset = offset.coerceAtLeast(0)
+        val rawItems = if (!regex.isNullOrBlank()) {
+            val compiledRegex = Pattern.compile(regex)
+            api.proxy().history { it.contains(compiledRegex) }
+        } else {
+            api.proxy().history()
+        }
+
+        val filtered = rawItems.let { list ->
+            val ordered = if (reverse) list.asReversed() else list
+            if (inScopeOnly) {
+                ordered.filter { it.request()?.url()?.let { url -> api.scope().isInScope(url) } == true }
+            } else {
+                ordered
+            }
+        }
+
+        val total = filtered.size
+        if (safeOffset >= total) {
+            return@mcpTool "Total matching items: $total. Reached end of items."
+        }
+
+        val page = filtered.subList(safeOffset, (safeOffset + safeCount).coerceAtMost(total))
+        val orderLabel = if (reverse) "newest-first" else "oldest-first"
+        buildString {
+            appendLine("Total matching items: $total (showing $safeOffset..${safeOffset + page.size - 1}, order=$orderLabel)")
+            page.forEach { item ->
+                appendLine(Json.encodeToString(item.toSummaryForm()))
+            }
+        }.trimEnd()
+    }
+
+    mcpTool<GetProxyHttpHistoryById>(
+        "Fetches the full HTTP request and response for a specific Proxy HTTP history item by its numeric id " +
+        "(obtained from list_proxy_http_history_summary). Supports custom maxLength (default 20000, max 200000)."
+    ) {
+        val allowed = checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history item #$id")
+        if (!allowed) {
+            return@mcpTool "HTTP history access denied by Burp Suite"
+        }
+
+        val item = api.proxy().history().firstOrNull { it.id() == id }
+            ?: return@mcpTool "Proxy HTTP history item with id=$id not found"
+
+        val safeMaxLength = maxLength.coerceIn(1_000, 200_000)
+        encodeHistoryItem(item.toDetailForm(), maxLength = safeMaxLength)
+    }
+
+    mcpTool<AnnotateProxyHistory>(
+        "Adds or updates notes and/or highlight color on a Proxy HTTP history item by id. " +
+        "Valid highlightColor values: NONE, RED, ORANGE, YELLOW, GREEN, CYAN, BLUE, PINK, MAGENTA, GRAY."
+    ) {
+        val item = api.proxy().history().firstOrNull { it.id() == id }
+            ?: return@mcpTool "Proxy HTTP history item with id=$id not found"
+
+        val parsedColor = highlightColor?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            HighlightColor.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+                ?: return@mcpTool "Invalid highlightColor '$raw'. Valid values: ${HighlightColor.entries.joinToString(", ") { it.name }}"
+        }
+
+        if (notes != null) {
+            item.annotations().setNotes(notes)
+        }
+        if (parsedColor != null) {
+            item.annotations().setHighlightColor(parsedColor)
+        }
+
+        "Updated proxy history item #$id (notes=${notes != null}, highlightColor=${parsedColor?.name ?: "unchanged"})"
+    }
+
+    mcpTool<GetSiteMap>(
+        "Lists items from Burp's Site Map. Supports optional urlPrefix, regex, and inScopeOnly filters. " +
+        "Defaults to summaryOnly=true to save tokens; set summaryOnly=false for full request/response pairs."
+    ) {
+        val allowed = checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "Site Map")
+        if (!allowed) {
+            return@mcpTool "Site Map access denied by Burp Suite"
+        }
+
+        val safeCount = count.coerceIn(1, 200)
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeMaxLength = maxLength.coerceIn(1_000, 100_000)
+
+        val baseItems = if (!urlPrefix.isNullOrBlank()) {
+            api.siteMap().requestResponses(SiteMapFilter.prefixFilter(urlPrefix))
+        } else {
+            api.siteMap().requestResponses()
+        }
+
+        val compiledRegex = regex?.takeIf { it.isNotBlank() }?.let { Pattern.compile(it) }
+        val filtered = baseItems.filter { item ->
+            val inScopeOk = !inScopeOnly || (item.request()?.url()?.let { url -> api.scope().isInScope(url) } == true)
+            val regexOk = compiledRegex == null || item.contains(compiledRegex)
+            inScopeOk && regexOk
+        }
+
+        val total = filtered.size
+        if (safeOffset >= total) {
+            return@mcpTool "Total matching Site Map items: $total. Reached end of items."
+        }
+
+        val page = filtered.subList(safeOffset, (safeOffset + safeCount).coerceAtMost(total))
+        buildString {
+            appendLine("Total matching Site Map items: $total (showing $safeOffset..${safeOffset + page.size - 1})")
+            page.forEach { item ->
+                if (summaryOnly) {
+                    appendLine(Json.encodeToString(item.toSiteMapSummary()))
+                } else {
+                    appendLine(encodeHistoryItem(item.toSerializableForm(), maxLength = safeMaxLength))
+                }
+            }
+        }.trimEnd()
     }
 
     mcpPaginatedTool<GetOrganizerItems>("Displays items within the Organizer tab") {
@@ -374,19 +571,23 @@ fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
     }
 
     mcpTool("get_active_editor_contents", "Outputs the contents of the user's active message editor") {
-        getActiveEditor(api)?.text ?: "<No active editor>"
+        withContext(Dispatchers.Swing) {
+            getActiveEditor(api)?.text ?: "<No active editor>"
+        }
     }
 
     mcpTool<SetActiveEditorContents>("Sets the content of the user's active message editor") {
-        val editor = getActiveEditor(api) ?: return@mcpTool "<No active editor>"
+        withContext(Dispatchers.Swing) {
+            val editor = getActiveEditor(api) ?: return@withContext "<No active editor>"
 
-        if (!editor.isEditable) {
-            return@mcpTool "<Current editor is not editable>"
+            if (!editor.isEditable) {
+                return@withContext "<Current editor is not editable>"
+            }
+
+            editor.text = text
+
+            "Editor text has been set"
         }
-
-        editor.text = text
-
-        "Editor text has been set"
     }
 }
 
@@ -418,7 +619,8 @@ data class SendHttp1Request(
     val content: String,
     override val targetHostname: String,
     override val targetPort: Int,
-    override val usesHttps: Boolean
+    override val usesHttps: Boolean,
+    val autoUpdateContentLength: Boolean = true
 ) : HttpServiceParams
 
 @Serializable
@@ -494,10 +696,54 @@ data class SetActiveEditorContents(val text: String)
 data class GetScannerIssues(override val count: Int, override val offset: Int) : Paginated
 
 @Serializable
-data class GetProxyHttpHistory(override val count: Int, override val offset: Int) : Paginated
+data class GetProxyHttpHistory(
+    override val count: Int,
+    override val offset: Int,
+    val reverse: Boolean = false,
+    val inScopeOnly: Boolean = false
+) : Paginated
 
 @Serializable
-data class GetProxyHttpHistoryRegex(val regex: String, override val count: Int, override val offset: Int) : Paginated
+data class GetProxyHttpHistoryRegex(
+    val regex: String,
+    override val count: Int,
+    override val offset: Int,
+    val reverse: Boolean = false,
+    val inScopeOnly: Boolean = false
+) : Paginated
+
+@Serializable
+data class ListProxyHttpHistorySummary(
+    val count: Int = 50,
+    val offset: Int = 0,
+    val regex: String? = null,
+    val inScopeOnly: Boolean = false,
+    val reverse: Boolean = true
+)
+
+@Serializable
+data class GetProxyHttpHistoryById(
+    val id: Int,
+    val maxLength: Int = 20_000
+)
+
+@Serializable
+data class AnnotateProxyHistory(
+    val id: Int,
+    val notes: String? = null,
+    val highlightColor: String? = null
+)
+
+@Serializable
+data class GetSiteMap(
+    val urlPrefix: String? = null,
+    val regex: String? = null,
+    val inScopeOnly: Boolean = false,
+    val summaryOnly: Boolean = true,
+    val count: Int = 50,
+    val offset: Int = 0,
+    val maxLength: Int = 5_000
+)
 
 @Serializable
 data class GetOrganizerItems(override val count: Int, override val offset: Int) : Paginated

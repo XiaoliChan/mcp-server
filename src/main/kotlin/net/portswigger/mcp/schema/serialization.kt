@@ -53,6 +53,51 @@ fun ProxyHttpRequestResponse.toSerializableForm(): HttpRequestResponse {
     )
 }
 
+fun ProxyHttpRequestResponse.toSummaryForm(): ProxyHistorySummary {
+    val resp = response()
+    val ann = annotations()
+    return ProxyHistorySummary(
+        id = id(),
+        method = request()?.method() ?: "",
+        url = request()?.url() ?: "",
+        statusCode = resp?.statusCode(),
+        responseLength = resp?.toByteArray()?.length(),
+        mimeType = runCatching { mimeType()?.name }.getOrNull(),
+        notes = ann?.notes()?.takeIf { it.isNotBlank() },
+        highlightColor = ann?.highlightColor()?.name?.takeIf { it != "NONE" }
+    )
+}
+
+fun ProxyHttpRequestResponse.toDetailForm(): ProxyHistoryItemDetail {
+    val req = request()
+    val resp = response()
+    val ann = annotations()
+    return ProxyHistoryItemDetail(
+        id = id(),
+        method = req?.method() ?: "",
+        url = req?.url() ?: "",
+        statusCode = resp?.statusCode(),
+        mimeType = runCatching { mimeType()?.name }.getOrNull(),
+        request = req?.toString() ?: "<no request>",
+        response = resp?.toString() ?: "<no response>",
+        notes = ann?.notes(),
+        highlightColor = ann?.highlightColor()?.name?.takeIf { it != "NONE" }
+    )
+}
+
+fun burp.api.montoya.http.message.HttpRequestResponse.toSiteMapSummary(): SiteMapSummary {
+    val req = request()
+    val resp = response()
+    val ann = annotations()
+    return SiteMapSummary(
+        method = req?.method() ?: "",
+        url = req?.url() ?: "",
+        statusCode = resp?.statusCode(),
+        responseLength = resp?.toByteArray()?.length(),
+        notes = ann?.notes()?.takeIf { it.isNotBlank() }
+    )
+}
+
 fun OrganizerItem.toSerializableForm(): OrganizerItemDetails {
     return OrganizerItemDetails(
         id = id(),
@@ -116,6 +161,40 @@ enum class AuditIssueConfidence {
 data class HttpRequestResponse(
     val request: String?,
     val response: String?,
+    val notes: String?
+)
+
+@Serializable
+data class ProxyHistorySummary(
+    val id: Int,
+    val method: String,
+    val url: String,
+    val statusCode: Short?,
+    val responseLength: Int?,
+    val mimeType: String?,
+    val notes: String?,
+    val highlightColor: String?
+)
+
+@Serializable
+data class ProxyHistoryItemDetail(
+    val id: Int,
+    val method: String,
+    val url: String,
+    val statusCode: Short?,
+    val mimeType: String?,
+    val request: String?,
+    val response: String?,
+    val notes: String?,
+    val highlightColor: String?
+)
+
+@Serializable
+data class SiteMapSummary(
+    val method: String,
+    val url: String,
+    val statusCode: Short?,
+    val responseLength: Int?,
     val notes: String?
 )
 

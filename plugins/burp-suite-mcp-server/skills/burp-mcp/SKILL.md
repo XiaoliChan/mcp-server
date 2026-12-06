@@ -58,8 +58,12 @@ entry including `url`; an entry with only the approval mode fails with `invalid 
 
 | Tool | Use |
 |---|---|
-| `get_proxy_http_history_regex` | First choice. Filters Proxy history by a Java regex over the whole request and response. |
-| `get_proxy_http_history` | Pages through all Proxy history in order. |
+| `list_proxy_http_history_summary` | First choice to browse traffic with minimal tokens (returns `id`, `method`, `url`, `statusCode`, `responseLength`, `notes`; newest-first by default). |
+| `get_proxy_http_history_by_id` | Fetch full request/response for a specific Proxy history `id` (configurable `maxLength`, default 20,000). |
+| `get_proxy_http_history_regex` | Filters full Proxy history items by Java regex (supports `reverse=true` and `inScopeOnly=true`). |
+| `get_proxy_http_history` | Pages through full Proxy history items (supports `reverse=true` and `inScopeOnly=true`). |
+| `annotate_proxy_history` | Adds notes and/or highlight color (`RED`, `ORANGE`, `YELLOW`, `GREEN`, etc.) to a Proxy history item by `id`. |
+| `get_site_map` | Lists Burp Site Map items (`summaryOnly=true` by default; supports `urlPrefix`, `regex`, `inScopeOnly`). |
 | `get_proxy_websocket_history[_regex]` | Same for WebSocket messages. |
 | `get_organizer_items[_regex]` | Items the user saved to Organizer. Often the ones they care about most. |
 | `get_scanner_issues` | Issues Burp Scanner has found (Professional only). |
@@ -119,10 +123,7 @@ the tab a name that says what it is for.
 
 The `set_*_options` tools only work when the user has ticked **Enable tools that can edit your config** in
 the `MCP` tab; otherwise they return a message saying so. Export first to learn the schema, then send only
-the keys you are changing.
-
-Their descriptions have the top-level key swapped. Use the key that matches the tool, not the description:
-`set_project_options` takes `{"project_options": {...}}` and `set_user_options` takes `{"user_options": {...}}`.
+the keys you are changing: `set_project_options` takes `{"project_options": {...}}` and `set_user_options` takes `{"user_options": {...}}`.
 
 ## Ground rules
 

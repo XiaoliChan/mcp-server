@@ -16,6 +16,7 @@ import io.modelcontextprotocol.kotlin.sdk.server.mcp
 import io.modelcontextprotocol.kotlin.sdk.server.mcpStreamableHttp
 import net.portswigger.mcp.config.McpConfig
 import net.portswigger.mcp.tools.registerTools
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URI
@@ -48,7 +49,7 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                 val allowedHosts = resolveAllowedHosts(bindHost)
 
                 val mcpServer = Server(
-                    serverInfo = Implementation("burp-suite", "1.1.2"), options = ServerOptions(
+                    serverInfo = Implementation("burp-suite", resolveServerVersion()), options = ServerOptions(
                         capabilities = ServerCapabilities(
                             tools = ServerCapabilities.Tools(listChanged = false)
                         )
@@ -224,6 +225,42 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
     }
 
     companion object {
+        private val VIRTUAL_INTERFACE_PREFIXES = listOf(
+            "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "lo", "vmnet", "vboxnet", "cni", "flannel"
+        )
+
+        internal fun resolveServerVersion(): String {
+            return KtorServerManager::class.java.`package`?.implementationVersion
+                ?.takeIf { it.isNotBlank() }
+                ?: "1.4.2"
+        }
+
+        internal fun detectPreferredLanIpv4(): String? {
+            return runCatching {
+                val candidates = mutableListOf<Pair<Int, String>>()
+                NetworkInterface.getNetworkInterfaces()?.asSequence()?.forEach { iface ->
+                    val name = iface.name.lowercase()
+                    if (!iface.isUp || iface.isLoopback || iface.isVirtual) return@forEach
+                    if (VIRTUAL_INTERFACE_PREFIXES.any { name.startsWith(it) }) return@forEach
+
+                    iface.inetAddresses.asSequence()
+                        .filterIsInstance<Inet4Address>()
+                        .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                        .forEach { addr ->
+                            val ip = addr.hostAddress ?: return@forEach
+                            val priority = when {
+                                ip.startsWith("192.168.") -> 1
+                                ip.startsWith("10.") -> 2
+                                addr.isSiteLocalAddress -> 3
+                                else -> 4
+                            }
+                            candidates.add(priority to ip)
+                        }
+                }
+                candidates.minByOrNull { it.first }?.second
+            }.getOrNull()
+        }
+
         internal fun extractToken(
             authorizationHeader: String?,
             apiKeyHeader: String?,

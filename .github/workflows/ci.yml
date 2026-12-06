@@ -35,7 +35,7 @@ jobs:
         run: ./gradlew test
 
       - name: Build extension JAR
-        run: ./gradlew embedProxyJar
+        run: ./gradlew shadowJar
 
       - name: Upload test reports
         if: failure()

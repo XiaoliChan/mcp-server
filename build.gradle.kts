@@ -1,34 +1,5 @@
 import java.time.Instant
 
-abstract class EmbedProxyJarTask : DefaultTask() {
-    @get:InputFile
-    abstract val shadowJarFile: RegularFileProperty
-
-    @get:InputDirectory
-    abstract val projectDir: DirectoryProperty
-
-    @get:Inject
-    abstract val execOperations: ExecOperations
-
-    @TaskAction
-    fun embedJar() {
-        val shadowJar = shadowJarFile.get().asFile
-        val libsDir = projectDir.dir("libs").get().asFile
-        val proxyJarFile = File(libsDir, "mcp-proxy-all.jar")
-
-        if (!proxyJarFile.exists()) {
-            throw GradleException("Proxy JAR not found at: ${proxyJarFile.absolutePath}")
-        }
-
-        execOperations.exec {
-            workingDir(projectDir.get().asFile)
-            commandLine("jar", "uf", shadowJar.absolutePath, "-C", libsDir.absolutePath, proxyJarFile.name)
-        }
-
-        logger.lifecycle("Embedded proxy JAR into ${shadowJar.name}")
-    }
-}
-
 plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.serialization)
@@ -126,14 +97,6 @@ tasks {
         exclude("module-info.class")
 
         duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    }
-
-    register<EmbedProxyJarTask>("embedProxyJar") {
-        group = "build"
-        description = "Embeds the MCP proxy JAR into the shadow JAR"
-        dependsOn(shadowJar)
-        shadowJarFile.set(shadowJar.flatMap { it.archiveFile })
-        projectDir.set(layout.projectDirectory)
     }
 
     build {

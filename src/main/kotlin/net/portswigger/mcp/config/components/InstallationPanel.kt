@@ -115,12 +115,13 @@ class InstallationPanel(
 
     fun refreshConnectionInfo() {
         if (!::streamableEndpointLabel.isInitialized || !::directConfigPreview.isInitialized) return
+        val rawHost = hostProvider().trim()
         val host = displayHost()
         val port = portProvider()
-        val wildcardHint = if (KtorServerManager.isWildcardBindHost(hostProvider())) {
-            "  (replace <burp-host-ip> with this machine's LAN IP)"
-        } else {
-            ""
+        val wildcardHint = when {
+            !KtorServerManager.isWildcardBindHost(rawHost) -> ""
+            host == "<burp-host-ip>" -> "  (replace <burp-host-ip> with this machine's LAN IP)"
+            else -> "  (listening on $rawHost)"
         }
         streamableEndpointLabel.text = "Streamable HTTP: http://$host:$port$STREAMABLE_HTTP_PATH$wildcardHint"
         sseEndpointLabel.text = "Legacy SSE: http://$host:$port"
@@ -132,7 +133,7 @@ class InstallationPanel(
         val raw = hostProvider().trim()
         return when {
             raw.isEmpty() -> "127.0.0.1"
-            KtorServerManager.isWildcardBindHost(raw) -> "<burp-host-ip>"
+            KtorServerManager.isWildcardBindHost(raw) -> KtorServerManager.detectPreferredLanIpv4() ?: "<burp-host-ip>"
             raw.contains(":") && !raw.startsWith("[") -> "[$raw]"
             else -> raw
         }
