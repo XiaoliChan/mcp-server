@@ -284,4 +284,16 @@ class HttpRequestSecurityTest {
             assertFalse(HttpRequestSecurity.checkHttpRequestPermission("test.example.com", 80, config))
         }
     }
+
+    @Test
+    fun `global wildcard should allow all targets when configured`() {
+        config.addAutoApproveTarget("*")
+
+        coEvery { mockApprovalHandler.requestApproval(any(), any(), config, any()) } returns false
+
+        runBlocking {
+            assertTrue(HttpRequestSecurity.checkHttpRequestPermission("any-target.internal", 8443, config))
+            assertTrue(HttpRequestSecurity.checkHttpRequestPermission("10.0.0.5", 80, config))
+        }
+    }
 }

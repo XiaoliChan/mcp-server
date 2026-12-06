@@ -7,13 +7,10 @@ import java.awt.GridBagLayout
 import java.awt.Insets
 import javax.swing.*
 import javax.swing.Box.createVerticalStrut
-import javax.swing.event.DocumentEvent
-import javax.swing.event.DocumentListener
 
 class AdvancedOptionsPanel(
     private val hostField: JTextField,
-    private val portField: JTextField,
-    private val reinstallNotice: WarningLabel
+    private val portField: JTextField
 ) : JPanel() {
 
     init {
@@ -22,7 +19,6 @@ class AdvancedOptionsPanel(
         alignmentX = LEFT_ALIGNMENT
 
         buildPanel()
-        setupFieldTracking()
     }
 
     override fun updateUI() {
@@ -40,28 +36,18 @@ class AdvancedOptionsPanel(
 
     private fun buildPanel() {
         add(Design.createSectionLabel("Advanced Options"))
-        add(createVerticalStrut(Design.Spacing.MD))
+        add(createVerticalStrut(Design.Spacing.SM))
+        add(JLabel("Toggle Enabled off to edit. Use 0.0.0.0 to allow remote connections.").apply {
+            alignmentX = LEFT_ALIGNMENT
+            font = Design.Typography.labelMedium
+            foreground = Design.Colors.onSurfaceVariant
+        })
+        add(createVerticalStrut(Design.Spacing.SM))
 
         val formPanel = createFormPanel(
             "Server host:" to hostField, "Server port:" to portField
         )
         add(formPanel)
-    }
-
-    private fun setupFieldTracking() {
-        trackChanges(hostField)
-        trackChanges(portField)
-    }
-
-    private fun trackChanges(field: JTextField) {
-        field.document.addDocumentListener(object : DocumentListener {
-            override fun insertUpdate(e: DocumentEvent?) = handle()
-            override fun removeUpdate(e: DocumentEvent?) = handle()
-            override fun changedUpdate(e: DocumentEvent?) = handle()
-            fun handle() {
-                reinstallNotice.isVisible = true
-            }
-        })
     }
 
     private fun createFormPanel(vararg fields: Pair<String, JComponent>): JPanel {

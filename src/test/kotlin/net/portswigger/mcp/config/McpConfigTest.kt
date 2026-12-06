@@ -24,7 +24,7 @@ class McpConfigTest {
                 val key = firstArg<String>()
                 storage[key] as? Boolean ?: when (key) {
                     "enabled" -> true
-                    "requireHttpRequestApproval" -> true
+                    "_requireAuth" -> true
                     else -> false
                 }
             }
@@ -274,14 +274,32 @@ class McpConfigTest {
 
     @Test
     fun `requireHttpRequestApproval should persist correctly`() {
-        assertTrue(config.requireHttpRequestApproval)
-
-        config.requireHttpRequestApproval = false
         assertFalse(config.requireHttpRequestApproval)
-        verify { persistedObject.setBoolean("requireHttpRequestApproval", false) }
 
         config.requireHttpRequestApproval = true
         assertTrue(config.requireHttpRequestApproval)
         verify { persistedObject.setBoolean("requireHttpRequestApproval", true) }
+
+        config.requireHttpRequestApproval = false
+        assertFalse(config.requireHttpRequestApproval)
+        verify { persistedObject.setBoolean("requireHttpRequestApproval", false) }
+    }
+
+    @Test
+    fun `apiToken should be auto-generated and regeneratable`() {
+        val initialToken = config.apiToken
+        assertTrue(initialToken.length >= 32, "Auto-generated API token should have strong entropy")
+
+        val regenerated = config.regenerateApiToken()
+        assertNotEquals(initialToken, regenerated)
+        assertEquals(regenerated, config.apiToken)
+    }
+
+    @Test
+    fun `requireAuth should default to true and persist changes`() {
+        assertTrue(config.requireAuth)
+        config.requireAuth = false
+        assertFalse(config.requireAuth)
+        verify { persistedObject.setBoolean("_requireAuth", false) }
     }
 }

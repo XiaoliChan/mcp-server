@@ -60,6 +60,8 @@ object HttpRequestSecurity {
 
         return targets.any { approved ->
             when {
+                approved == "*" -> true
+
                 approved.equals(target, ignoreCase = true) -> true
 
                 approved.equals(hostOnly, ignoreCase = true) -> true

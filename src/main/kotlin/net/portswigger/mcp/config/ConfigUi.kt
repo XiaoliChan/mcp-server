@@ -7,15 +7,16 @@ import kotlinx.coroutines.launch
 import net.portswigger.mcp.ServerState
 import net.portswigger.mcp.Swing
 import net.portswigger.mcp.config.components.*
-import net.portswigger.mcp.providers.Provider
 import java.awt.BorderLayout
 import java.awt.Component.CENTER_ALIGNMENT
 import java.awt.GridBagLayout
 import javax.swing.*
 import javax.swing.Box.*
 import javax.swing.JOptionPane.ERROR_MESSAGE
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 
-class ConfigUi(private val config: McpConfig, private val providers: List<Provider>) {
+class ConfigUi(private val config: McpConfig) {
 
     private val panel = JPanel(BorderLayout())
     val component: JComponent get() = panel
@@ -43,19 +44,19 @@ class ConfigUi(private val config: McpConfig, private val providers: List<Provid
     private val validationErrorLabel = WarningLabel()
     private val hostField = JTextField(15)
     private val portField = JTextField(5)
-    private val reinstallNotice = WarningLabel("Make sure to reinstall after changing server settings")
 
     private lateinit var serverConfigurationPanel: ServerConfigurationPanel
     private lateinit var advancedOptionsPanel: AdvancedOptionsPanel
-    private lateinit var autoApproveTargetsPanel: AutoApproveTargetsPanel
     private lateinit var installationPanel: InstallationPanel
 
     private var toggleListener: ((Boolean) -> Unit)? = null
     private var suppressToggleEvents: Boolean = false
 
-    private val dataAccessRefreshListener: () -> Unit = {
+    private val authRefreshListener: () -> Unit = {
         SwingUtilities.invokeLater {
-            serverConfigurationPanel.updateDataAccessCheckboxes()
+            if (::installationPanel.isInitialized) {
+                installationPanel.refreshConnectionInfo()
+            }
         }
     }
 
@@ -70,34 +71,41 @@ class ConfigUi(private val config: McpConfig, private val providers: List<Provid
 
     private fun initializeComponents() {
         serverConfigurationPanel = ServerConfigurationPanel(
-            config = config, enabledToggle = enabledToggle, validationErrorLabel = validationErrorLabel
+            config = config,
+            enabledToggle = enabledToggle,
+            validationErrorLabel = validationErrorLabel
         )
 
         advancedOptionsPanel = AdvancedOptionsPanel(
-            hostField = hostField, portField = portField, reinstallNotice = reinstallNotice
+            hostField = hostField, portField = portField
         )
-
-        autoApproveTargetsPanel = AutoApproveTargetsPanel(config = config)
 
         installationPanel = InstallationPanel(
-            config = config, providers = providers, reinstallNotice = reinstallNotice, parentComponent = panel
+            config = config,
+            parentComponent = panel,
+            hostProvider = { hostField.text },
+            portProvider = { portField.text.trim().toIntOrNull() ?: config.port }
         )
+
+        val endpointSyncListener = object : DocumentListener {
+            override fun insertUpdate(e: DocumentEvent?) = installationPanel.refreshConnectionInfo()
+            override fun removeUpdate(e: DocumentEvent?) = installationPanel.refreshConnectionInfo()
+            override fun changedUpdate(e: DocumentEvent?) = installationPanel.refreshConnectionInfo()
+        }
+        hostField.document.addDocumentListener(endpointSyncListener)
+        portField.document.addDocumentListener(endpointSyncListener)
 
         setupConfigListeners()
     }
 
     private fun setupConfigListeners() {
-        val handle = config.addDataAccessChangeListener(dataAccessRefreshListener)
-        listenerHandles.add(handle)
+        val authHandle = config.addAuthChangeListener(authRefreshListener)
+        listenerHandles.add(authHandle)
     }
 
     fun cleanup() {
         listenerHandles.forEach { it.remove() }
         listenerHandles.clear()
-
-        if (::autoApproveTargetsPanel.isInitialized) {
-            autoApproveTargetsPanel.cleanup()
-        }
     }
 
     fun onEnabledToggled(listener: (Boolean) -> Unit) {
@@ -105,8 +113,8 @@ class ConfigUi(private val config: McpConfig, private val providers: List<Provid
     }
 
     fun getConfig(): McpConfig {
-        config.host = hostField.text
-        portField.text.toIntOrNull()?.let { config.port = it }
+        config.host = hostField.text.trim()
+        portField.text.trim().toIntOrNull()?.let { config.port = it }
         return config
     }
 
@@ -198,15 +206,11 @@ class ConfigUi(private val config: McpConfig, private val providers: List<Provid
         rightPanelContent.add(serverConfigurationPanel)
         rightPanelContent.add(createVerticalStrut(Design.Spacing.LG))
 
-        rightPanelContent.add(autoApproveTargetsPanel)
-
-        rightPanelContent.add(createVerticalStrut(15))
         rightPanelContent.add(advancedOptionsPanel)
-        rightPanelContent.add(createVerticalGlue())
-        rightPanelContent.add(reinstallNotice)
-        rightPanelContent.add(createVerticalStrut(10))
+        rightPanelContent.add(createVerticalStrut(Design.Spacing.LG))
 
         rightPanelContent.add(installationPanel)
+        rightPanelContent.add(createVerticalGlue())
 
         val columnsPanel = ResponsiveColumnsPanel(leftPanel, rightPanel)
         panel.add(columnsPanel, BorderLayout.CENTER)

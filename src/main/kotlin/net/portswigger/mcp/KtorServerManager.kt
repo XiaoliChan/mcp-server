@@ -16,7 +16,10 @@ import io.modelcontextprotocol.kotlin.sdk.server.mcp
 import io.modelcontextprotocol.kotlin.sdk.server.mcpStreamableHttp
 import net.portswigger.mcp.config.McpConfig
 import net.portswigger.mcp.tools.registerTools
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URI
+import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -24,6 +27,8 @@ import java.util.concurrent.TimeUnit
 const val STREAMABLE_HTTP_PATH = "/mcp"
 private const val MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 private const val MCP_PROTOCOL_VERSION_HEADER = "Mcp-Protocol-Version"
+private const val API_KEY_HEADER = "X-API-Key"
+private const val TOKEN_QUERY_PARAM = "token"
 
 class KtorServerManager(private val api: MontoyaApi) : ServerManager {
 
@@ -38,6 +43,10 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                 server?.stop(1000, 5000)
                 server = null
 
+                val bindHost = config.host.trim()
+                val wildcardBind = isWildcardBindHost(bindHost)
+                val allowedHosts = resolveAllowedHosts(bindHost)
+
                 val mcpServer = Server(
                     serverInfo = Implementation("burp-suite", "1.1.2"), options = ServerOptions(
                         capabilities = ServerCapabilities(
@@ -46,10 +55,12 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                     )
                 )
 
-                server = embeddedServer(Netty, port = config.port, host = config.host) {
+                server = embeddedServer(Netty, port = config.port, host = bindHost) {
                     install(CORS) {
-                        allowHost("localhost:${config.port}")
-                        allowHost("127.0.0.1:${config.port}")
+                        allowedHosts.forEach { allowedHost ->
+                            val hostForCors = if (allowedHost.contains(":")) "[$allowedHost]" else allowedHost
+                            allowHost("$hostForCors:${config.port}")
+                        }
 
                         allowMethod(HttpMethod.Get)
                         allowMethod(HttpMethod.Post)
@@ -57,6 +68,8 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
 
                         allowHeader(HttpHeaders.ContentType)
                         allowHeader(HttpHeaders.Accept)
+                        allowHeader(HttpHeaders.Authorization)
+                        allowHeader(API_KEY_HEADER)
                         allowHeader("Last-Event-ID")
                         allowHeader(MCP_SESSION_ID_HEADER)
                         allowHeader(MCP_PROTOCOL_VERSION_HEADER)
@@ -72,27 +85,48 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                         val host = call.request.header("Host")
                         val referer = call.request.header("Referer")
                         val userAgent = call.request.header("User-Agent")
+                        val browserRequest = isBrowserRequest(userAgent)
 
-                        if (origin != null && !isValidOrigin(origin)) {
+                        if (origin != null && !isValidOrigin(origin, allowedHosts)) {
                             api.logging().logToOutput("Blocked DNS rebinding attack from origin: $origin")
                             call.respond(HttpStatusCode.Forbidden)
+                            finish()
                             return@intercept
-                        } else if (isBrowserRequest(userAgent)) {
+                        } else if (origin == null && browserRequest) {
                             api.logging().logToOutput("Blocked browser request without Origin header")
                             call.respond(HttpStatusCode.Forbidden)
+                            finish()
                             return@intercept
                         }
 
-                        if (host != null && !isValidHost(host, config.port)) {
+                        val allowAnyNonBrowserHost = wildcardBind && !browserRequest && origin == null && referer == null
+                        if (host != null && !isValidHost(host, config.port, allowedHosts, allowAnyNonBrowserHost)) {
                             api.logging().logToOutput("Blocked DNS rebinding attack from host: $host")
                             call.respond(HttpStatusCode.Forbidden)
+                            finish()
                             return@intercept
                         }
 
-                        if (referer != null && !isValidReferer(referer)) {
+                        if (referer != null && !isValidReferer(referer, allowedHosts)) {
                             api.logging().logToOutput("Blocked suspicious request from referer: $referer")
                             call.respond(HttpStatusCode.Forbidden)
+                            finish()
                             return@intercept
+                        }
+
+                        if (config.requireAuth && call.request.httpMethod != HttpMethod.Options) {
+                            val providedToken = extractToken(
+                                authorizationHeader = call.request.header(HttpHeaders.Authorization),
+                                apiKeyHeader = call.request.header(API_KEY_HEADER),
+                                queryToken = call.request.queryParameters[TOKEN_QUERY_PARAM]
+                            )
+                            if (!isValidToken(config.apiToken, providedToken)) {
+                                api.logging().logToOutput("Blocked unauthorized MCP request to ${call.request.uri}")
+                                call.response.header(HttpHeaders.WWWAuthenticate, "Bearer")
+                                call.respond(HttpStatusCode.Unauthorized, "Unauthorized: invalid or missing API token")
+                                finish()
+                                return@intercept
+                            }
                         }
 
                         call.response.header("X-Frame-Options", "DENY")
@@ -102,12 +136,18 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                     }
 
                     // Legacy HTTP+SSE transport at "/", used by the bundled stdio proxy and existing clients.
-                    mcp {
+                    // DNS rebinding protection is enforced by the outer Ktor pipeline interceptor above,
+                    // which dynamically supports configured remote bind hosts and wildcard binds.
+                    @Suppress("DEPRECATION")
+                    mcp(enableDnsRebindingProtection = false) {
                         mcpServer
                     }
 
                     // Streamable HTTP transport at "/mcp", for clients that do not speak legacy SSE (e.g. Codex).
-                    mcpStreamableHttp(path = STREAMABLE_HTTP_PATH) {
+                    mcpStreamableHttp(
+                        path = STREAMABLE_HTTP_PATH,
+                        enableDnsRebindingProtection = false
+                    ) {
                         mcpServer
                     }
 
@@ -116,7 +156,7 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
                     start(wait = false)
                 }
 
-                api.logging().logToOutput("Started MCP server on ${config.host}:${config.port}")
+                api.logging().logToOutput("Started MCP server on $bindHost:${config.port}")
                 callback(ServerState.Running)
 
             } catch (e: Exception) {
@@ -150,17 +190,9 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
         executor.awaitTermination(10, TimeUnit.SECONDS)
     }
 
-    private fun isValidOrigin(origin: String): Boolean {
-        try {
-            val url = URI(origin).toURL()
-            val hostname = url.host.lowercase()
-
-            val allowedHosts = setOf("localhost", "127.0.0.1")
-
-            return hostname in allowedHosts
-        } catch (_: Exception) {
-            return false
-        }
+    private fun isValidOrigin(origin: String, allowedHosts: Set<String>): Boolean {
+        val hostname = extractUriHost(origin) ?: return false
+        return hostname in allowedHosts
     }
 
     private fun isBrowserRequest(userAgent: String?): Boolean {
@@ -174,13 +206,129 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
         return browserIndicators.any { userAgentLower.contains(it) }
     }
 
-    private fun isValidHost(host: String, expectedPort: Int): Boolean {
-        try {
-            val parts = host.split(":")
-            val hostname = parts[0].lowercase()
-            val port = if (parts.size > 1) parts[1].toIntOrNull() else null
+    private fun isValidReferer(referer: String, allowedHosts: Set<String>): Boolean {
+        val hostname = extractUriHost(referer) ?: return false
+        return hostname in allowedHosts
+    }
 
-            val allowedHosts = setOf("localhost", "127.0.0.1")
+    private fun extractUriHost(uriString: String): String? {
+        return try {
+            val uri = URI(uriString)
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return null
+            val rawHost = uri.host ?: return null
+            rawHost.removeSurrounding("[", "]").lowercase().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        internal fun extractToken(
+            authorizationHeader: String?,
+            apiKeyHeader: String?,
+            queryToken: String?
+        ): String? {
+            if (!authorizationHeader.isNullOrBlank()) {
+                val trimmed = authorizationHeader.trim()
+                if (trimmed.equals("Bearer", ignoreCase = true)) {
+                    return null
+                }
+                if (trimmed.startsWith("Bearer ", ignoreCase = true)) {
+                    return trimmed.substring(7).trim().takeIf { it.isNotEmpty() }
+                }
+                return trimmed
+            }
+            if (!apiKeyHeader.isNullOrBlank()) {
+                return apiKeyHeader.trim()
+            }
+            if (!queryToken.isNullOrBlank()) {
+                return queryToken.trim()
+            }
+            return null
+        }
+
+        internal fun isValidToken(expectedToken: String, providedToken: String?): Boolean {
+            val expected = expectedToken.trim()
+            val provided = providedToken?.trim()
+            if (expected.isEmpty() || provided.isNullOrEmpty()) return false
+            return MessageDigest.isEqual(
+                expected.toByteArray(Charsets.UTF_8),
+                provided.toByteArray(Charsets.UTF_8)
+            )
+        }
+
+        internal fun isWildcardBindHost(bindHost: String): Boolean {
+            return bindHost.trim().removeSurrounding("[", "]").lowercase() in setOf("0.0.0.0", "::")
+        }
+
+        internal fun resolveAllowedHosts(bindHost: String): Set<String> {
+            val hosts = linkedSetOf("localhost", "127.0.0.1", "::1")
+            val normalized = bindHost.trim().removeSurrounding("[", "]").lowercase()
+
+            if (isWildcardBindHost(normalized)) {
+                runCatching {
+                    NetworkInterface.getNetworkInterfaces()?.asSequence()?.forEach { iface ->
+                        iface.inetAddresses.asSequence().forEach { addr ->
+                            addr.hostAddress?.substringBefore('%')?.lowercase()?.let { hosts.add(it) }
+                        }
+                    }
+                }
+                runCatching {
+                    InetAddress.getLocalHost().hostName?.lowercase()?.takeIf { it.isNotBlank() }?.let { hosts.add(it) }
+                }
+            } else if (normalized.isNotEmpty()) {
+                hosts.add(normalized)
+            }
+
+            return hosts
+        }
+
+        internal fun parseHostHeader(host: String): Pair<String, Int?>? {
+            val trimmed = host.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
+
+            if (trimmed.startsWith("[")) {
+                val closingBracket = trimmed.indexOf(']')
+                if (closingBracket <= 1) return null
+                val hostname = trimmed.substring(1, closingBracket).lowercase()
+                val remainder = trimmed.substring(closingBracket + 1)
+                return when {
+                    remainder.isEmpty() -> hostname to null
+                    remainder.startsWith(":") -> {
+                        val port = remainder.substring(1).toIntOrNull() ?: return null
+                        if (port !in 1..65535) return null
+                        hostname to port
+                    }
+                    else -> null
+                }
+            }
+
+            val colonIndex = trimmed.indexOf(':')
+            if (colonIndex < 0) {
+                return trimmed.lowercase() to null
+            }
+            if (trimmed.indexOf(':', colonIndex + 1) >= 0) return null
+
+            val hostname = trimmed.substring(0, colonIndex).lowercase()
+            if (hostname.isEmpty()) return null
+            val port = trimmed.substring(colonIndex + 1).toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            return hostname to port
+        }
+
+        internal fun isValidHost(
+            host: String,
+            expectedPort: Int,
+            allowedHosts: Set<String>,
+            allowAnyNonBrowserHost: Boolean = false
+        ): Boolean {
+            val (hostname, port) = parseHostHeader(host) ?: return false
+
+            if (allowAnyNonBrowserHost) {
+                return true
+            }
+
             if (hostname !in allowedHosts) {
                 return false
             }
@@ -190,21 +338,6 @@ class KtorServerManager(private val api: MontoyaApi) : ServerManager {
             }
 
             return true
-        } catch (_: Exception) {
-            return false
-        }
-    }
-
-    private fun isValidReferer(referer: String): Boolean {
-        try {
-            val url = URI(referer).toURL()
-            val hostname = url.host.lowercase()
-
-            val allowedHosts = setOf("localhost", "127.0.0.1")
-            return hostname in allowedHosts
-
-        } catch (_: Exception) {
-            return false
         }
     }
 }

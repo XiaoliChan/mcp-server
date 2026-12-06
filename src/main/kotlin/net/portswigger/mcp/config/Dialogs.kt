@@ -60,40 +60,65 @@ object Dialogs {
         }
     }
 
+    private fun createMessageIcon(symbol: String, color: Color): JComponent {
+        return object : JComponent() {
+            init {
+                preferredSize = Dimension(38, 38)
+                minimumSize = Dimension(38, 38)
+                maximumSize = Dimension(38, 38)
+                isOpaque = false
+            }
+
+            override fun paintComponent(g: Graphics) {
+                super.paintComponent(g)
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+
+                    val size = minOf(width, height) - 4
+                    val x = (width - size) / 2
+                    val y = (height - size) / 2
+
+                    g2.color = color
+                    g2.stroke = BasicStroke(2.2f)
+                    g2.drawOval(x, y, size, size)
+
+                    g2.font = Design.Typography.headlineMedium.deriveFont(Font.BOLD, 18f)
+                    val fm = g2.fontMetrics
+                    val textX = (width - fm.stringWidth(symbol)) / 2
+                    val textY = (height - fm.height) / 2 + fm.ascent
+                    g2.drawString(symbol, textX, textY)
+                } finally {
+                    g2.dispose()
+                }
+            }
+        }
+    }
+
     fun showMessageDialog(
         parent: Component?, message: String, messageType: Int
     ) {
         val dialog = createDialog(parent)
 
-        val iconLabel = when (messageType) {
-            JOptionPane.ERROR_MESSAGE -> JLabel("⚠").apply {
-                font = Design.Typography.headlineMedium
-                foreground = Design.Colors.error
-                horizontalAlignment = SwingConstants.CENTER
-                preferredSize = Dimension(40, 40)
-            }
-
-            JOptionPane.WARNING_MESSAGE -> JLabel("⚠").apply {
-                font = Design.Typography.headlineMedium
-                foreground = Design.Colors.warning
-                horizontalAlignment = SwingConstants.CENTER
-                preferredSize = Dimension(40, 40)
-            }
-
-            JOptionPane.INFORMATION_MESSAGE -> JLabel("ⓘ").apply {
-                font = Design.Typography.headlineMedium
-                foreground = Design.Colors.primary
-                horizontalAlignment = SwingConstants.CENTER
-                preferredSize = Dimension(40, 40)
-            }
-
+        val iconComponent = when (messageType) {
+            JOptionPane.ERROR_MESSAGE -> createMessageIcon("!", Design.Colors.error)
+            JOptionPane.WARNING_MESSAGE -> createMessageIcon("!", Design.Colors.warning)
+            JOptionPane.INFORMATION_MESSAGE -> createMessageIcon("i", Design.Colors.primary)
             else -> null
         }
 
-        val messageLabel = JLabel(wrapText(message)).apply {
-            font = Design.Typography.bodyLarge
-            foreground = Design.Colors.onSurface
-            horizontalAlignment = SwingConstants.CENTER
+        val messagePanel = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = false
+            alignmentX = Component.CENTER_ALIGNMENT
+            wrapText(message).split("\n").forEach { line ->
+                add(JLabel(line).apply {
+                    font = Design.Typography.bodyLarge
+                    foreground = Design.Colors.onSurface
+                    alignmentX = Component.CENTER_ALIGNMENT
+                })
+            }
         }
 
         val contentPanel = JPanel().apply {
@@ -102,14 +127,13 @@ object Dialogs {
             border = EmptyBorder(Design.Spacing.XL, Design.Spacing.XL, Design.Spacing.LG, Design.Spacing.XL)
         }
 
-        if (iconLabel != null) {
-            iconLabel.alignmentX = Component.CENTER_ALIGNMENT
-            contentPanel.add(iconLabel)
+        if (iconComponent != null) {
+            iconComponent.alignmentX = Component.CENTER_ALIGNMENT
+            contentPanel.add(iconComponent)
             contentPanel.add(Box.createVerticalStrut(Design.Spacing.MD))
         }
 
-        messageLabel.alignmentX = Component.CENTER_ALIGNMENT
-        contentPanel.add(messageLabel)
+        contentPanel.add(messagePanel)
         contentPanel.add(Box.createVerticalStrut(Design.Spacing.LG))
 
         val okButton = Design.createFilledButton("OK").apply {

@@ -4,9 +4,6 @@ import burp.api.montoya.BurpExtension
 import burp.api.montoya.MontoyaApi
 import net.portswigger.mcp.config.ConfigUi
 import net.portswigger.mcp.config.McpConfig
-import net.portswigger.mcp.providers.ClaudeDesktopProvider
-import net.portswigger.mcp.providers.ManualProxyInstallerProvider
-import net.portswigger.mcp.providers.ProxyJarManager
 
 @Suppress("unused")
 class ExtensionBase : BurpExtension {
@@ -17,14 +14,7 @@ class ExtensionBase : BurpExtension {
         val config = McpConfig(api.persistence().extensionData(), api.logging())
         val serverManager = KtorServerManager(api)
 
-        val proxyJarManager = ProxyJarManager(api.logging())
-
-        val configUi = ConfigUi(
-            config = config, providers = listOf(
-                ClaudeDesktopProvider(api.logging(), proxyJarManager),
-                ManualProxyInstallerProvider(api.logging(), proxyJarManager),
-            )
-        )
+        val configUi = ConfigUi(config = config)
 
         configUi.onEnabledToggled { enabled ->
             configUi.getConfig()

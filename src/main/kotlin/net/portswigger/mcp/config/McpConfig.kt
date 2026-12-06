@@ -3,6 +3,8 @@ package net.portswigger.mcp.config
 import burp.api.montoya.logging.Logging
 import burp.api.montoya.persistence.PersistedObject
 import java.lang.ref.WeakReference
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
@@ -13,10 +15,31 @@ class McpConfig(storage: PersistedObject, private val logging: Logging) {
 
     var enabled by storage.boolean(true)
     var configEditingTooling by storage.boolean(false)
-    var host by storage.string("127.0.0.1")
+    var host by storage.string("0.0.0.0")
     var port by storage.int(9876)
-    var requireHttpRequestApproval by storage.boolean(true)
-    var requireDataAccessApproval by storage.boolean(true)
+    var requireHttpRequestApproval by storage.boolean(false)
+    var requireDataAccessApproval by storage.boolean(false)
+
+    private var _requireAuth by storage.boolean(true)
+    var requireAuth: Boolean
+        get() = _requireAuth
+        set(value) {
+            if (_requireAuth != value) {
+                _requireAuth = value
+                notifyAuthChanged()
+            }
+        }
+
+    private var _apiToken by storage.string("")
+    var apiToken: String
+        get() = _apiToken
+        set(value) {
+            val trimmed = value.trim()
+            if (_apiToken != trimmed) {
+                _apiToken = trimmed
+                notifyAuthChanged()
+            }
+        }
 
     private var _alwaysAllowHttpHistory by storage.boolean(false)
     var alwaysAllowHttpHistory: Boolean
@@ -53,6 +76,7 @@ class McpConfig(storage: PersistedObject, private val logging: Logging) {
     private var _autoApproveTargets by storage.stringList("")
     private val targetsChangeListeners = CopyOnWriteArrayList<ListenerRegistration>()
     private val dataAccessChangeListeners = CopyOnWriteArrayList<ListenerRegistration>()
+    private val authChangeListeners = CopyOnWriteArrayList<ListenerRegistration>()
 
     var autoApproveTargets: String
         get() = _autoApproveTargets
@@ -68,6 +92,37 @@ class McpConfig(storage: PersistedObject, private val logging: Logging) {
         val valid = current.filter { TargetValidation.isValidTarget(it) }
         if (valid.size != current.size) {
             _autoApproveTargets = valid.joinToString(TARGET_SEPARATOR)
+        }
+        if (_apiToken.isBlank()) {
+            _apiToken = generateApiToken()
+        }
+    }
+
+    fun regenerateApiToken(): String {
+        val newToken = generateApiToken()
+        apiToken = newToken
+        return newToken
+    }
+
+    fun addAuthChangeListener(listener: () -> Unit): ListenerHandle {
+        val registration = ListenerRegistration(listener)
+        authChangeListeners.add(registration)
+        return ListenerHandle { removeAuthChangeListener(registration) }
+    }
+
+    private fun removeAuthChangeListener(registration: ListenerRegistration) {
+        authChangeListeners.remove(registration)
+    }
+
+    private fun notifyAuthChanged() {
+        cleanupStaleListeners(authChangeListeners)
+        val listeners = authChangeListeners.mapNotNull { it.listener.get() }
+        listeners.forEach { listener ->
+            try {
+                listener()
+            } catch (e: Exception) {
+                logging.logToError("Auth change listener failed: ${e.message}")
+            }
         }
     }
 
@@ -155,6 +210,17 @@ class McpConfig(storage: PersistedObject, private val logging: Logging) {
     fun cleanup() {
         targetsChangeListeners.clear()
         dataAccessChangeListeners.clear()
+        authChangeListeners.clear()
+    }
+
+    companion object {
+        private val secureRandom = SecureRandom()
+
+        fun generateApiToken(): String {
+            val bytes = ByteArray(32)
+            secureRandom.nextBytes(bytes)
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        }
     }
 }
 

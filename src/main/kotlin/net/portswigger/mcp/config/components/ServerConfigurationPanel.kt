@@ -3,11 +3,16 @@ package net.portswigger.mcp.config.components
 import net.portswigger.mcp.config.Design
 import net.portswigger.mcp.config.McpConfig
 import net.portswigger.mcp.config.ToggleSwitch
+import java.awt.Dimension
 import java.awt.FlowLayout
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import java.awt.event.ItemEvent
 import javax.swing.*
 import javax.swing.Box.createHorizontalStrut
 import javax.swing.Box.createVerticalStrut
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 
 class ServerConfigurationPanel(
     private val config: McpConfig,
@@ -15,9 +20,8 @@ class ServerConfigurationPanel(
     private val validationErrorLabel: WarningLabel
 ) : JPanel() {
 
-    private lateinit var alwaysAllowHttpHistoryCheckBox: JCheckBox
-    private lateinit var alwaysAllowWebSocketHistoryCheckBox: JCheckBox
-    private lateinit var alwaysAllowOrganizerCheckBox: JCheckBox
+    private lateinit var apiTokenField: JTextField
+    private var suppressTokenEvents: Boolean = false
 
     init {
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -44,56 +48,24 @@ class ServerConfigurationPanel(
         add(Design.createSectionLabel("Server Configuration"))
         add(createVerticalStrut(Design.Spacing.MD))
 
-        val enabledPanel = createEnabledPanel()
-        add(enabledPanel)
+        add(createEnabledPanel())
         add(createVerticalStrut(Design.Spacing.MD))
 
         val configEditingToolingCheckBox = createCheckBoxWithSubtitle(
             "Enable tools that can edit your config",
-            "WARNING: Can execute code",
+            "WARNING: Allows MCP client to modify Burp config (can execute code)",
             config.configEditingTooling
         ) { config.configEditingTooling = it }
         add(configEditingToolingCheckBox)
         add(createVerticalStrut(Design.Spacing.MD))
 
-        val httpRequestApprovalCheckBox = createStandardCheckBox(
-            "Require approval for HTTP requests", config.requireHttpRequestApproval
-        ) { config.requireHttpRequestApproval = it }
-        add(httpRequestApprovalCheckBox)
-        add(createVerticalStrut(Design.Spacing.MD))
-
-        val dataAccessApprovalCheckBox = createDataAccessApprovalCheckBox()
-        add(dataAccessApprovalCheckBox)
+        add(createApiTokenPanel())
         add(createVerticalStrut(Design.Spacing.SM))
-
-        alwaysAllowHttpHistoryCheckBox = createIndentedCheckBox(
-            "Always allow HTTP history access", config.alwaysAllowHttpHistory, config.requireDataAccessApproval
-        ) { config.alwaysAllowHttpHistory = it }
-        add(alwaysAllowHttpHistoryCheckBox)
-        add(createVerticalStrut(Design.Spacing.SM))
-
-        alwaysAllowWebSocketHistoryCheckBox = createIndentedCheckBox(
-            "Always allow WebSocket history access",
-            config.alwaysAllowWebSocketHistory,
-            config.requireDataAccessApproval
-        ) { config.alwaysAllowWebSocketHistory = it }
-        add(alwaysAllowWebSocketHistoryCheckBox)
-        add(createVerticalStrut(Design.Spacing.SM))
-
-        alwaysAllowOrganizerCheckBox = createIndentedCheckBox(
-            "Always allow Organizer access",
-            config.alwaysAllowOrganizer,
-            config.requireDataAccessApproval
-        ) { config.alwaysAllowOrganizer = it }
-        add(alwaysAllowOrganizerCheckBox)
-        add(createVerticalStrut(Design.Spacing.MD))
-
-        val filterConfigCredentialsCheckBox = createCheckBoxWithSubtitle(
-            "Filter config credentials",
-            "Hides sensitive data in config files (Platform Authentication, socks proxy, etc.)",
-            config.filterConfigCredentials
-        ) { config.filterConfigCredentials = it }
-        add(filterConfigCredentialsCheckBox)
+        add(JLabel("Token authentication is always enabled (Authorization: Bearer <token> or X-API-Key).").apply {
+            alignmentX = LEFT_ALIGNMENT
+            font = Design.Typography.labelMedium
+            foreground = Design.Colors.onSurfaceVariant
+        })
 
         add(validationErrorLabel)
     }
@@ -112,60 +84,49 @@ class ServerConfigurationPanel(
         return enabledPanel
     }
 
-    private fun createDataAccessApprovalCheckBox(): JCheckBox {
-        return createStandardCheckBox(
-            "Require approval for project data access", config.requireDataAccessApproval
-        ) { enabled ->
-            config.requireDataAccessApproval = enabled
-            if (!enabled) {
-                config.alwaysAllowHttpHistory = false
-                config.alwaysAllowWebSocketHistory = false
-                config.alwaysAllowOrganizer = false
-                alwaysAllowHttpHistoryCheckBox.isSelected = false
-                alwaysAllowWebSocketHistoryCheckBox.isSelected = false
-                alwaysAllowOrganizerCheckBox.isSelected = false
-            }
-            alwaysAllowHttpHistoryCheckBox.isEnabled = enabled
-            alwaysAllowWebSocketHistoryCheckBox.isEnabled = enabled
-            alwaysAllowOrganizerCheckBox.isEnabled = enabled
-        }
-    }
-
-    fun updateDataAccessCheckboxes() {
-        SwingUtilities.invokeLater {
-            alwaysAllowHttpHistoryCheckBox.isSelected = config.alwaysAllowHttpHistory
-            alwaysAllowWebSocketHistoryCheckBox.isSelected = config.alwaysAllowWebSocketHistory
-            alwaysAllowOrganizerCheckBox.isSelected = config.alwaysAllowOrganizer
-        }
-    }
-
-    private fun createStandardCheckBox(
-        text: String, initialValue: Boolean, onChange: (Boolean) -> Unit
-    ): JCheckBox {
-        return JCheckBox(text).apply {
-            alignmentX = LEFT_ALIGNMENT
-            isSelected = initialValue
-            font = Design.Typography.bodyLarge
-            foreground = Design.Colors.onSurface
-            addItemListener { event ->
-                onChange(event.stateChange == ItemEvent.SELECTED)
-            }
-        }
-    }
-
-    private fun createIndentedCheckBox(
-        text: String, initialValue: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit
-    ): JCheckBox {
-        return JCheckBox(text).apply {
-            alignmentX = LEFT_ALIGNMENT
-            isSelected = initialValue
-            isEnabled = enabled
+    private fun createApiTokenPanel(): JPanel {
+        apiTokenField = JTextField(config.apiToken, 28).apply {
             font = Design.Typography.bodyMedium
-            foreground = Design.Colors.onSurfaceVariant
-            border = BorderFactory.createEmptyBorder(0, Design.Spacing.LG, 0, 0)
-            addItemListener { event ->
-                onChange(event.stateChange == ItemEvent.SELECTED)
+            preferredSize = Dimension(300, 32)
+            maximumSize = Dimension(380, 32)
+            document.addDocumentListener(object : DocumentListener {
+                override fun insertUpdate(e: DocumentEvent?) = syncToken()
+                override fun removeUpdate(e: DocumentEvent?) = syncToken()
+                override fun changedUpdate(e: DocumentEvent?) = syncToken()
+                private fun syncToken() {
+                    if (!suppressTokenEvents) {
+                        config.apiToken = text
+                    }
+                }
+            })
+        }
+
+        val copyTokenButton = Design.createOutlinedButton("Copy").apply {
+            addActionListener {
+                val selection = StringSelection(apiTokenField.text.trim())
+                Toolkit.getDefaultToolkit().systemClipboard.setContents(selection, selection)
             }
+        }
+
+        val regenerateTokenButton = Design.createOutlinedButton("Regenerate").apply {
+            addActionListener {
+                val newToken = config.regenerateApiToken()
+                suppressTokenEvents = true
+                apiTokenField.text = newToken
+                suppressTokenEvents = false
+            }
+        }
+
+        return JPanel(FlowLayout(FlowLayout.LEFT, Design.Spacing.SM, 0)).apply {
+            isOpaque = false
+            alignmentX = LEFT_ALIGNMENT
+            add(JLabel("API token:").apply {
+                font = Design.Typography.bodyLarge
+                foreground = Design.Colors.onSurface
+            })
+            add(apiTokenField)
+            add(copyTokenButton)
+            add(regenerateTokenButton)
         }
     }
 
@@ -202,5 +163,4 @@ class ServerConfigurationPanel(
             add(subtitlePanel)
         }
     }
-
 }
